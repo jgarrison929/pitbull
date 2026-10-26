@@ -19,6 +19,7 @@ import { timedLoadJobPage } from "@/server/job-page";
 import { requireUser, type CurrentUser } from "@/server/session";
 import { runAction } from "@/app/app/assistant/actions";
 import { LocalTime } from "@/components/app/local-time";
+import { JobScheduleSection } from "@/components/app/gantt";
 
 export default function JobPage({ params }: PageProps<"/app/jobs/[number]">) {
   return (
@@ -69,6 +70,7 @@ export async function Job({
     coData,
     crewRows,
     reportedByPlan,
+    schedule,
   } = data;
   const {
     canEdit,
@@ -551,6 +553,7 @@ export async function Job({
           searchUrl={`/app/jobs/${p.job.number}/cost-items/search`}
         />
       ) : null}
+      {schedule ? <JobScheduleSection schedule={schedule} /> : null}
       <Section
         title="Changes on this job"
         meta="Every edit, report, approve, return, and change order, by anyone on this job"
