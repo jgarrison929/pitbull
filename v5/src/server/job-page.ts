@@ -17,6 +17,7 @@ import {
   getApprovalPendingByCostItem,
   getReportedActualsForPlans,
 } from "@/server/progress";
+import { getJobSchedule } from "@/server/schedule-view";
 import { seedNow } from "@/server/seed-clock";
 
 type Role = (typeof users.$inferSelect)["role"];
@@ -126,6 +127,8 @@ export async function loadJobPage(
     getApprovalPendingByCostItem(companyId, p.job.id),
     listChangeOrders(companyId, p.job.number),
     caps.canCreatePlan ? listCrews(companyId) : Promise.resolve([]),
+    // Harbor (draft) returns showScheduleNav:false — section stays hidden.
+    getJobSchedule(companyId, p.job.number),
   ]);
 
   const pagePlans = await pagePlansP;
@@ -142,7 +145,15 @@ export async function loadJobPage(
   );
 
   const [
-    [changes, draftClaim, evControls, approvalPending, coData, crewRows],
+    [
+      changes,
+      draftClaim,
+      evControls,
+      approvalPending,
+      coData,
+      crewRows,
+      schedule,
+    ],
     reportedByPlan,
   ] = await Promise.all([siblingsP, reportedP]);
 
@@ -160,6 +171,7 @@ export async function loadJobPage(
     coData,
     crewRows,
     reportedByPlan,
+    schedule,
   };
 }
 

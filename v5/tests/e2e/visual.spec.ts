@@ -283,9 +283,26 @@ function visualSuite(theme: "light" | "dark") {
           page.locator('[data-testid="plan-card"][data-plan-date="2026-10-21"]'),
         ).toBeVisible();
         await expect(page.getByTestId("plan-history")).toBeVisible();
+        await expect(page.getByTestId("job-schedule-section")).toBeVisible();
         await expect(page.getByTestId("job-changes")).toBeVisible();
         await expect(page.getByTestId("job-finish")).toBeVisible();
         await shotPage(page, `job-desktop${suffix}`);
+      });
+
+      test("schedule gantt as pm", async ({ page }) => {
+        await signIn(page, "pm");
+        await page.goto("/app/jobs/25-031/schedule");
+        await expect(page.getByTestId("job-gantt")).toBeVisible();
+        const chart = page.getByTestId("gantt-chart");
+        await expect(chart).toBeVisible();
+        // Stack + chart both mount; scope to the desktop chart surface.
+        await expect(
+          chart.locator('[data-testid="gantt-activity"][data-code="A"]'),
+        ).toBeVisible();
+        await expect(
+          chart.locator('[data-testid="gantt-activity"][data-code="C"]'),
+        ).toBeVisible();
+        await shotPage(page, `schedule-desktop${suffix}`);
       });
 
       test("harbor 26-010 change history as pm", async ({ page }) => {
@@ -295,6 +312,8 @@ function visualSuite(theme: "light" | "dark") {
         const changes = page.getByTestId("job-changes");
         await expect(changes).toBeVisible();
         await expect(changes.locator("li").first()).toBeVisible();
+        // Draft Harbor has no Schedule nav entry (5.1.0-c).
+        await expect(page.getByTestId("job-schedule-section")).toHaveCount(0);
         await shotPage(page, `job-harbor-desktop${suffix}`);
       });
 
@@ -351,7 +370,23 @@ function visualSuite(theme: "light" | "dark") {
           page.locator('[data-testid="plan-card"][data-plan-date="2026-10-21"]'),
         ).toBeVisible();
         await expect(page.getByTestId("plan-history")).toBeVisible();
+        await expect(page.getByTestId("job-schedule-section")).toBeVisible();
         await shotPage(page, `job-phone${suffix}`);
+      });
+
+      test("schedule stacked list as pm", async ({ page }) => {
+        await signIn(page, "pm");
+        await page.goto("/app/jobs/25-031/schedule");
+        await expect(page.getByTestId("job-gantt")).toBeVisible();
+        const stack = page.getByTestId("gantt-stack");
+        await expect(stack).toBeVisible();
+        await expect(page.getByTestId("gantt-chart")).toBeHidden();
+        // Stack + chart both mount; scope to the phone stack surface.
+        await expect(
+          stack.locator('[data-testid="gantt-activity"][data-code="C"]'),
+        ).toBeVisible();
+        await expect(page.getByTestId("phone-tab-bar")).toBeVisible();
+        await shotPage(page, `schedule-phone${suffix}`);
       });
 
       test("harbor 26-010 change history as pm", async ({ page }) => {
@@ -359,6 +394,8 @@ function visualSuite(theme: "light" | "dark") {
         await page.goto("/app/jobs/26-010");
         await expect(page.getByText("No changes yet.")).toHaveCount(0);
         await expect(page.getByTestId("job-changes")).toBeVisible();
+        // Draft Harbor has no Schedule nav entry (5.1.0-c).
+        await expect(page.getByTestId("job-schedule-section")).toHaveCount(0);
         await shotPage(page, `job-harbor-phone${suffix}`);
       });
 

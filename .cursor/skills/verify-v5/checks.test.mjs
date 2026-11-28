@@ -414,7 +414,8 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   const repo = path.resolve(here, "../../..");
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
   const gitAt = (cwd) => (args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  assert.deepEqual(scheduleRouteAtCommit(head, gitAt(repo)), { present: false, error: null }, "this commit has no schedule route");
+  // 5.1.0-c ships the schedule route on this HEAD; crawl gate must see it present.
+  assert.deepEqual(scheduleRouteAtCommit(head, gitAt(repo)), { present: true, error: null }, "this commit has the schedule route");
   const fix = specFixture(false);
   try {
     const absentOnDisk = scheduleRouteAtCommit(fix.sha, gitAt(fix.dir));
@@ -456,7 +457,7 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   } finally {
     rmSync(fix.dir, { recursive: true, force: true });
   }
-  results.push("schedule gate: route file at the verified commit; absent on this HEAD; present only once committed; bad sha, missing v5/src tree, and missing root tree fail closed");
+  results.push("schedule gate: route file at the verified commit; present on this HEAD; fixture absent until committed; bad sha, missing v5/src tree, and missing root tree fail closed");
 
   const sched = {
     ...good,
