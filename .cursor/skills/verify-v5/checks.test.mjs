@@ -2,7 +2,7 @@
 // Must-fail self-tests for the pure checks in checks.mjs. Each new check must FAIL on bad input and
 // PASS on the good twin of that input. No network, no Playwright. Run: node checks.test.mjs
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,12 +34,13 @@ import {
   textHasMoney,
 } from "./checks.mjs";
 import { parseLsRemoteTags } from "./main-ci.mjs";
+import { CONFIRM_DIALOG_CANCEL, CONFIRM_DIALOG_CONFIRM, CONFIRM_DIALOG_ROLE, CONFIRM_GRACE_MS, confirmDecision, confirmIfDialog, watchForDialog } from "./confirm-dialog.mjs";
 import { parsePostgresUrl } from "./db-url.mjs";
 import { capRawText, captureFailure, RAW_TEXT_CAP, redactHeaders, redactText, redactUrl, safeJson, secretValues, startFailureRecorder } from "./evidence.mjs";
 import { evaluateResetTimes, RESET_BUDGET_MS, RESET_IDLE_CAP_MS, RESET_IDLE_MS, RESET_SAMPLES, RESET_TIMEOUT_MS, runResetTimeStep } from "./reset-time.mjs";
 import { execFileSync } from "node:child_process";
 import { PORTFOLIO_ROWS_TIMEOUT_MS, PORTFOLIO_SETTLE_MS, PORTFOLIO_STEP, portfolioOk, runPortfolioStep, waitForRowCount } from "./portfolio.mjs";
-import { CRAWL_ROLES, CRAWL_WIDTHS, expectedNavLoads, navCrawlPages, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures } from "./crawl.mjs";
+import { CRAWL_ROLES, CRAWL_WIDTHS, changesPath, expectedNavLoads, jobStripHits, navCrawlPages, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, schedulePath, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
 import { csvLeafCodes, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillItemList, drillLoadPlan, drillPath, expectedDrillLoads, partCFailures, partCItemFor, seedChildEnv, leakedSeedEnvKeys, SEED_CHILD_ENV_ALLOW, seedDrillItems } from "./drill.mjs";
 import {
   acceptanceItems,
@@ -49,11 +50,15 @@ import {
   buildRcChecks,
   deployedForMainRule,
   failureSegments,
+  appliedMigrationTags,
+  evaluateAppliedJournal,
   evaluateRcAcceptance,
   evaluateRcHead,
   evaluateRcMigrations,
   journalAppliesCleanly,
+  journalSkipFailures,
   migrationsAdded,
+  RESERVED_GAPS,
   parseRcMerges,
   phoneChecksEnabled,
   readRcHistory,
@@ -163,9 +168,11 @@ assert.equal(emptyHitAllowed({ path: "/app/jobs/25-031", ...draft }), false);
   assert.match(src, /phoneChecks = false/, "phone checks default off");
   assert.match(src, /if \(phoneChecks\) f\.push\(\.\.\.evaluatePhoneUx\(row\)\)/, "evaluateCrawlRow calls evaluatePhoneUx only when asked");
   const crawlSrc = readFileSync(path.join(here, "crawl.mjs"), "utf8");
-  for (const field of ["docScrollWidth", "viewportWidth", "tapMisses", "textMisses", "clips", "primaryActions", "clipCount"]) {
+  for (const field of ["docScrollWidth", "viewportWidth", "tapMisses", "textMisses", "clips", "primaryActions", "clipCount", "stripPastRight", "changeItems"]) {
     assert.ok(crawlSrc.includes(field), `measurePage must record ${field}`);
   }
+  assert.match(crawlSrc, /phoneOverflowWidths\.includes\(intendedW\)/, "job-strip right edge is recorded only at the phone overflow widths");
+  assert.match(crawlSrc, /rect\.right > clientWidth/, "job-strip clause compares getBoundingClientRect().right to clientWidth");
   assert.match(crawlSrc, /classifyClip\(/, "the crawl classifies clips with classifyClip");
   assert.match(crawlSrc, /secondaryReachable\(/, "the crawl decides reachability with secondaryReachable");
   assert.match(crawlSrc, /textHasMoney\(/, "a $ amount anywhere in the clipped text is money");
@@ -185,12 +192,45 @@ assert.equal(emptyHitAllowed({ path: "/app/jobs/25-031", ...draft }), false);
     evaluateCrawlRow({
       ...phone,
       docScrollWidth: 422,
+      stripPastRight: [{ text: "I-5 Culvert 24-077", right: 373, clientWidth: 320 }],
       tapMisses: [{ tag: "button", w: 20, h: 20, text: "Go" }],
       textMisses: [{ kind: "secondary", px: 11, text: "Portfolio" }],
       clips: [{ kind: "money", text: "$1,234.56", reachable: true, ellipsis: true }],
       primaryActions: [],
     }),
   );
+  const stripPast = evaluatePhoneUx({ ...phone, stripPastRight: [{ text: "I-5 Culvert 24-077", right: 373, clientWidth: 320 }] });
+  mustFail("job-strip element past clientWidth at 320", stripPast);
+  assert.match(stripPast[0], /job-strip element "I-5 Culvert 24-077" right 373 > clientWidth 320/, stripPast[0]);
+  const strip390 = evaluatePhoneUx({ ...phone, width: 390, docScrollWidth: 390, viewportWidth: 390, stripPastRight: [{ text: "I-5 Culvert 24-077", right: 410, clientWidth: 390 }] });
+  mustFail("job-strip element past clientWidth at 390", strip390);
+  assert.match(strip390[0], /job-strip element "I-5 Culvert 24-077" right 410 > clientWidth 390/);
+  mustPass("job-strip wrapped inside clientWidth", evaluatePhoneUx({ ...phone, stripPastRight: [] }));
+  mustPass("job-strip observation missing is skipped", evaluatePhoneUx(phone));
+  mustPass("job-strip past the edge at 1280 is outside the clause", evaluatePhoneUx({ ...phone, width: 1280, docScrollWidth: 1280, viewportWidth: 1280, stripPastRight: [{ text: "I-5 Culvert 24-077", right: 1400, clientWidth: 1280 }] }));
+  assert.match(crawlSrc, /out\.stripPastRight = jobStripHits\(/, "scanPage must record a missing job strip");
+  assert.deepEqual(jobStripHits("/status", false, []), [], "pages outside /app and /app/jobs do not require the strip");
+  assert.deepEqual(jobStripHits("/phone/overflow", false, []), []);
+  const stripGone = (path, width) => evaluateCrawlRow({
+    ...good,
+    path,
+    final: path,
+    width,
+    seededCounts: path === "/app" ? { portfolioRows: 4, costRows: 0 } : good.seededCounts,
+    docScrollWidth: width,
+    viewportWidth: width,
+    tapMisses: [],
+    textMisses: [],
+    clips: [],
+    stripPastRight: jobStripHits(path, false, []),
+  }, { phoneChecks: true }).filter((f) => /job-strip missing/.test(f));
+  const gone320 = stripGone("/app", 320);
+  mustFail("job strip removed at 320 with phone checks on", gone320);
+  assert.match(gone320[0], /job-strip missing/);
+  const gone390 = stripGone("/app/jobs/25-031", 390);
+  mustFail("job strip removed at 390 with phone checks on", gone390);
+  assert.match(gone390[0], /job-strip missing/);
+  mustPass("job strip missing ignored with phone checks off", evaluateCrawlRow({ ...good, stripPastRight: [{ missing: true }] }));
   mustFail("document scrollWidth 422px at viewport 320", evaluatePhoneUx({ ...phone, docScrollWidth: 422 }));
   mustFail("document scrollWidth 400px at viewport 390", evaluatePhoneUx({ ...phone, width: 390, docScrollWidth: 400, viewportWidth: 390 }));
   mustPass("422px document inside a 1280 viewport", evaluatePhoneUx({ ...phone, width: 1280, docScrollWidth: 422, viewportWidth: 1280 }));
@@ -289,13 +329,26 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
 {
   const jobs = ["24-118", "25-031", "24-077", "26-010"];
   const pages = navCrawlPages(jobs);
-  assert.deepEqual(pages, ["/app", "/app/jobs/24-118", "/app/jobs/25-031", "/app/jobs/24-077", "/app/jobs/26-010", "/app/assistant", "/changelog", "/status", "/roadmap"]);
+  const changesPages = jobs.map((j) => changesPath(j));
+  assert.deepEqual(pages, [
+    "/app",
+    "/app/jobs/24-118", "/app/jobs/24-118/changes",
+    "/app/jobs/25-031", "/app/jobs/25-031/changes",
+    "/app/jobs/24-077", "/app/jobs/24-077/changes",
+    "/app/jobs/26-010", "/app/jobs/26-010/changes",
+    "/app/assistant", "/changelog", "/status", "/roadmap",
+  ]);
+  for (const p of changesPages) assert.ok(pages.includes(p), p);
   const plan = navCrawlPlan(jobs);
   assert.deepEqual(plan[0].widths, [320, 390, 768, 1280]);
   assert.deepEqual(plan[1], { pages: ["/roadmap"], widths: [375, 1440] });
-  // 4 roles × 9 pages × 4 widths = 144, plus /roadmap × 4 roles × 2 extra widths = 8.
-  assert.equal(expectedNavLoads(plan), 152);
-  results.push("nav crawl plan: 9 pages incl. /roadmap × 4 widths + /roadmap × 375/1440 → 152 loads");
+  // 4 roles × 13 pages × 4 widths = 208, plus /roadmap × 4 roles × 2 extra widths = 8.
+  // 13 = /app + 4 job pages + 4 /changes + assistant + changelog + status + /roadmap.
+  assert.equal(expectedNavLoads(plan), 216);
+  const omitted = plan.map((pass) => ({ ...pass, pages: pass.pages.filter((p) => !p.endsWith("/changes")) }));
+  assert.equal(expectedNavLoads(omitted), 152, "a plan without /changes is the old 152-load count");
+  assert.notEqual(expectedNavLoads(omitted), expectedNavLoads(plan), "dropping /changes fails the load count");
+  results.push("nav crawl plan: 13 pages incl. /changes and /roadmap × 4 widths + /roadmap × 375/1440 → 216 loads; without /changes the count is 152");
   const row = (role, width) => ({ ...good, role, width, path: "/roadmap", final: "/roadmap", seededCounts: {}, hasMain: true });
   const full = CRAWL_ROLES.flatMap((r) => [...CRAWL_WIDTHS, ...ROADMAP_EXTRA_WIDTHS].map((w) => row(r, w)));
   mustPass("/roadmap crawled for 4 roles × 6 widths", roadmapCoverageFailures(full));
@@ -305,6 +358,166 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   mustFail("/roadmap 1501 ms", roadmapCoverageFailures(full.map((r, i) => (i === 3 ? { ...r, idleMs: 1501 } : r))));
   mustFail("/roadmap banned word", roadmapCoverageFailures(full.map((r, i) => (i === 5 ? { ...r, text: "5.0.2 coming soon" } : r))));
   mustFail("/roadmap error boundary", roadmapCoverageFailures(full.map((r, i) => (i === 7 ? { ...r, text: "Something went wrong" } : r))));
+}
+
+// ---- 5.1.0-c /schedule in the nav crawl (gated on the route file, not a version) ----
+{
+  const jobs = ["24-118", "25-031", "24-077", "26-010"];
+  const active = ["24-077", "24-118", "25-031"];
+  const off = navCrawlPlan(jobs);
+  assert.deepEqual(off[0].pages, [
+    "/app",
+    "/app/jobs/24-118", "/app/jobs/24-118/changes",
+    "/app/jobs/25-031", "/app/jobs/25-031/changes",
+    "/app/jobs/24-077", "/app/jobs/24-077/changes",
+    "/app/jobs/26-010", "/app/jobs/26-010/changes",
+    "/app/assistant", "/changelog", "/status", "/roadmap",
+  ]);
+  assert.deepEqual(off[1], { pages: ["/roadmap"], widths: [375, 1440] });
+  assert.equal(expectedNavLoads(off), 216, "no schedule jobs leaves the 216-load plan");
+  const plan = navCrawlPlan(jobs, active);
+  const schedulePages = active.map((j) => `/app/jobs/${j}/schedule`);
+  assert.deepEqual(plan[0].pages, [
+    "/app",
+    "/app/jobs/24-118", "/app/jobs/24-118/changes",
+    "/app/jobs/25-031", "/app/jobs/25-031/changes",
+    "/app/jobs/24-077", "/app/jobs/24-077/changes",
+    "/app/jobs/26-010", "/app/jobs/26-010/changes",
+    ...schedulePages,
+    "/app/assistant", "/changelog", "/status", "/roadmap",
+  ]);
+  assert.deepEqual(plan[0].pages.filter((p) => SCHEDULE_PATH.test(p)), schedulePages);
+  assert.deepEqual(plan[1].pages, ["/roadmap", ...schedulePages]);
+  assert.ok(!plan[0].pages.some((p) => p.includes("26-010/schedule")), "Harbor is not a schedule page");
+  assert.deepEqual(plan[0].widths, [320, 390, 768, 1280]);
+  assert.deepEqual(plan[1].widths, [375, 1440]);
+  assert.deepEqual(scheduleWidths(), [320, 390, 768, 1280, 375, 1440]);
+  // 4 roles × (16 pages × 4 widths + 4 pages × 2 extra widths) = 288.
+  // 16 = /app + 4 job pages + 4 /changes + 3 active /schedule + assistant + changelog + status + /roadmap.
+  // The extra pass is /roadmap plus those same 3 /schedule pages. Without /schedule the count stays 216.
+  assert.equal(expectedNavLoads(plan), 288);
+  const withoutChanges = plan.map((pass) => ({ ...pass, pages: pass.pages.filter((p) => !p.endsWith("/changes")) }));
+  assert.equal(expectedNavLoads(withoutChanges), 224, "dropping /changes from the schedule plan is the 224-load count");
+  const verifySrc = readFileSync(path.join(here, "verify.mjs"), "utf8");
+  assert.match(verifySrc, /scheduleRouteAtCommit\(expectedFull/);
+  assert.match(verifySrc, /scheduleGate\.present \? seedTargets\.active : \[\]/);
+  assert.doesNotMatch(verifySrc, /5\.1\.0/, "the crawl gate is not a version string");
+  const gateSrc = scheduleRouteAtCommit.toString();
+  assert.match(gateSrc, /cat-file/);
+  assert.match(gateSrc, /ls-tree/);
+  assert.match(gateSrc, /:\(literal\)/);
+  assert.match(gateSrc, /SCHEDULE_ROUTE_FILE/);
+  assert.doesNotMatch(gateSrc, /exists on disk, but not in/, "an unreadable tree is not treated as absent");
+  assert.doesNotMatch(gateSrc, /5\.1\.0/);
+  assert.equal(SCHEDULE_ROUTE_FILE, "v5/src/app/app/jobs/[number]/schedule/page.tsx");
+  assert.deepEqual(SCHEDULE_ROLE_ACCESS, { executive: true, pm: true, superintendent: true, foreman: true });
+  const repo = path.resolve(here, "../../..");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  const gitAt = (cwd) => (args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  assert.deepEqual(scheduleRouteAtCommit(head, gitAt(repo)), { present: false, error: null }, "this commit has no schedule route");
+  const fix = specFixture(false);
+  try {
+    const absentOnDisk = scheduleRouteAtCommit(fix.sha, gitAt(fix.dir));
+    assert.deepEqual(absentOnDisk, { present: false, error: null });
+    const page = path.join(fix.dir, "v5/src/app/app/jobs/[number]/schedule/page.tsx");
+    mkdirSync(path.dirname(page), { recursive: true });
+    writeFileSync(page, "export default function Page(){return null}\n");
+    const onDiskOnly = scheduleRouteAtCommit(fix.sha, gitAt(fix.dir));
+    assert.deepEqual(onDiskOnly, { present: false, error: null }, "a file only in the worktree is not in the commit");
+    execFileSync("git", ["add", "."], { cwd: fix.dir });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "schedule route"], { cwd: fix.dir });
+    const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: fix.dir, encoding: "utf8" }).trim();
+    assert.deepEqual(scheduleRouteAtCommit(sha, gitAt(fix.dir)), { present: true, error: null });
+    const bad = scheduleRouteAtCommit("f".repeat(40), gitAt(fix.dir));
+    assert.equal(bad.present, false);
+    assert.match(bad.error ?? "", /^fatal:/, `an unreadable commit fails closed; got ${JSON.stringify(bad)}`);
+    const srcTree = execFileSync("git", ["rev-parse", `${sha}:v5/src`], { cwd: fix.dir, encoding: "utf8" }).trim();
+    const rootTree = execFileSync("git", ["rev-parse", `${sha}^{tree}`], { cwd: fix.dir, encoding: "utf8" }).trim();
+    const broken = [];
+    try {
+      for (const [label, oid, re] of [
+        ["b8 missing v5/src tree object", srcTree, /Could not read/],
+        ["b7 missing root tree object", rootTree, /not a tree object/],
+      ]) {
+        const dir = mkdtempSync(path.join(os.tmpdir(), "verify-v5-tree-"));
+        broken.push(dir);
+        cpSync(fix.dir, dir, { recursive: true });
+        const objectFile = path.join(dir, ".git", "objects", oid.slice(0, 2), oid.slice(2));
+        assert.equal(existsSync(objectFile), true, `${label}: loose object ${oid} must be deleted, not a packed no-op`);
+        rmSync(objectFile);
+        const gate = scheduleRouteAtCommit(sha, gitAt(dir));
+        assert.equal(gate.present, false, label);
+        assert.match(gate.error ?? "", re, `${label} must fail closed; got ${JSON.stringify(gate)}`);
+        mustFail(label, [gate.error]);
+      }
+    } finally {
+      for (const dir of broken) rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(fix.dir, { recursive: true, force: true });
+  }
+  results.push("schedule gate: route file at the verified commit; absent on this HEAD; present only once committed; bad sha, missing v5/src tree, and missing root tree fail closed");
+
+  const sched = {
+    ...good,
+    path: "/app/jobs/25-031/schedule",
+    final: "/app/jobs/25-031/schedule",
+    seededCounts: { costRows: 0, activityRows: 5 },
+    text: "A Mobilize. B. C Pier columns. D. E.",
+  };
+  mustPass("schedule page with activities and no cost rows", evaluateCrawlRow(sched));
+  mustPass("schedule page at exactly 1500 ms", evaluateCrawlRow({ ...sched, idleMs: 1500 }));
+  mustFail("schedule page with no activities", evaluateCrawlRow({ ...sched, seededCounts: { costRows: 12, activityRows: 0 } }));
+  mustFail("schedule page 1501 ms", evaluateCrawlRow({ ...sched, idleMs: 1501 }));
+  mustFail("schedule page 'coming soon'", evaluateCrawlRow({ ...sched, text: "Coming soon" }));
+  mustFail("schedule page HTTP 500", evaluateCrawlRow({ ...sched, status: 500 }));
+  mustFail("schedule page horizontal overflow", evaluateCrawlRow({ ...sched, overflowPx: 1 }));
+  mustFail("schedule page ERP", evaluateCrawlRow({ ...sched, text: "Export to ERP" }));
+  mustFail("schedule page error boundary", evaluateCrawlRow({ ...sched, text: "Application error: a client-side exception has occurred" }));
+  mustFail("job page still needs cost rows", evaluateCrawlRow({ ...good, seededCounts: { costRows: 0, activityRows: 5 } }));
+  const clipped = { ...sched, width: 320, clips: [{ kind: "money", text: "$1,234.56", ellipsis: true, reachable: false }], clipCount: 1 };
+  mustPass("schedule clip ignored when phone checks are off", evaluateCrawlRow(clipped));
+  mustFail("schedule clip fails when phone checks are on", evaluateCrawlRow(clipped, { phoneChecks: true }));
+
+  const jobRow = (job, links, role = "pm", width = 390) => ({
+    role, width, path: `/app/jobs/${job}`, scheduleLinks: links,
+  });
+  const linked = CRAWL_ROLES.flatMap((role) => CRAWL_WIDTHS.map((width) => jobRow("25-031", [schedulePath("25-031")], role, width)));
+  const harbor = CRAWL_ROLES.flatMap((role) => CRAWL_WIDTHS.map((width) => jobRow("26-010", [], role, width)));
+  mustPass("schedule link on each active job, none on Harbor", scheduleNavFailures([...linked, ...harbor], { scheduleJobs: active }));
+  mustFail("schedule link missing at one width", scheduleNavFailures(linked.map((r) => (r.role === "pm" && r.width === 320 ? { ...r, scheduleLinks: [] } : r)), { scheduleJobs: ["25-031"] }));
+  mustFail("schedule link on a job with no schedule", scheduleNavFailures([jobRow("26-010", [schedulePath("26-010")])], { scheduleJobs: active }));
+  const foremanOff = { ...SCHEDULE_ROLE_ACCESS, foreman: false };
+  mustFail("excluded role sees the schedule link", scheduleNavFailures([jobRow("25-031", [schedulePath("25-031")], "foreman", 320)], { scheduleJobs: active, access: foremanOff }));
+  mustPass("excluded role with no schedule link", scheduleNavFailures([jobRow("25-031", [], "foreman", 320)], { scheduleJobs: active, access: foremanOff }));
+
+  const load = (role, width, job) => ({ role, width, path: schedulePath(job) });
+  const covered = CRAWL_ROLES.flatMap((role) => scheduleWidths().flatMap((width) => active.map((job) => load(role, width, job))));
+  mustPass("schedule crawled for 4 roles × 6 widths × active jobs", scheduleCoverageFailures(covered, active));
+  mustFail("schedule missing for an allowed role at one width", scheduleCoverageFailures(covered.filter((r) => !(r.role === "foreman" && r.width === 768 && r.path.endsWith("/25-031/schedule"))), active));
+  for (const width of scheduleWidths()) {
+    const failures = scheduleCoverageFailures(covered.filter((r) => r.width !== width), active);
+    mustFail(`schedule missing at width ${width}`, failures);
+    assert.ok(failures.some((m) => m.includes(`@${width} `)), `dropping width ${width} must name that width: ${failures[0] ?? "(none)"}`);
+  }
+  for (const role of CRAWL_ROLES) {
+    const failures = scheduleCoverageFailures(covered.filter((r) => r.role !== role), active);
+    mustFail(`schedule missing for role ${role}`, failures);
+    assert.ok(failures.some((m) => m.startsWith(`${role}@`)), `dropping role ${role} must name that role: ${failures[0] ?? "(none)"}`);
+  }
+  mustPass("excluded role is not required to have a 200 schedule load", scheduleCoverageFailures(covered.filter((r) => r.role !== "foreman"), active, { access: foremanOff }));
+
+  const denial = { role: "pm", width: 390, path: schedulePath("26-010"), status: 404, seededCounts: { activityRows: 0 } };
+  mustPass("direct schedule URL 404 is a denial", scheduleDenialFailures(denial));
+  mustPass("direct schedule URL 403 is a denial", scheduleDenialFailures({ ...denial, status: 403 }));
+  mustFail("direct schedule URL 500 is not a denial", scheduleDenialFailures({ ...denial, status: 500 }));
+  mustFail("direct schedule URL 200 showed the schedule", scheduleDenialFailures({ ...denial, status: 200 }));
+  mustFail("direct schedule URL 404 that still lists activities", scheduleDenialFailures({ ...denial, seededCounts: { activityRows: 1 } }));
+  assert.match(scheduleNavFailures([jobRow("25-031", [], "pm", 768)], { scheduleJobs: ["25-031"] })[0], /pm@768 \/app\/jobs\/25-031: schedule link missing/);
+  assert.match(scheduleCoverageFailures(covered.filter((r) => !(r.role === "foreman" && r.width === 768 && r.path.endsWith("/25-031/schedule"))), active)[0], /foreman@768 \/app\/jobs\/25-031\/schedule: schedule missing/);
+  assert.match(scheduleDenialFailures({ ...denial, status: 500 })[0], /HTTP 500 is not a denial/);
+  assert.match(evaluateCrawlRow({ ...sched, idleMs: 1501 })[0], /1501 ms > 1500 ms budget/);
+  assert.match(evaluateCrawlRow({ ...sched, text: "coming soon" })[0], /banned "coming soon"/);
 }
 
 // ---- #706 cost-item drill-downs in the nav crawl ----
@@ -393,7 +606,13 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   mustPass("role without access refused (404) on every item", drillCoverageFailures(rows.map((r) => (r.role === "executive" ? { ...r, status: 404, seededCounts: { costItemTiles: 0 } } : r)), big, { roles: CRAWL_ROLES, access: noExec }));
   // The job-page cost-rows rule still applies to job pages (and anything under /app/jobs/ that is not a cost item).
   mustFailWith("job page still needs cost rows", [evaluateCrawlRow({ ...good, seededCounts: { costRows: 0, costItemTiles: 1 } })].flat(), /job has no cost rows/);
-  mustFailWith("job changes page still needs cost rows", evaluateCrawlRow({ ...good, path: "/app/jobs/25-031/changes", final: "/app/jobs/25-031/changes", seededCounts: { costRows: 0 } }), /job has no cost rows/);
+  const changesRow = { ...good, path: "/app/jobs/25-031/changes", final: "/app/jobs/25-031/changes", text: "Luis Ortega changed the pour", seededCounts: { costRows: 0, changeItems: 3 } };
+  mustPass("job changes page with items does not need cost rows", evaluateCrawlRow(changesRow));
+  mustPass("job changes page at 1500 ms", evaluateCrawlRow({ ...changesRow, idleMs: 1500 }));
+  mustFailWith("job changes page with 0 items", evaluateCrawlRow({ ...changesRow, seededCounts: { costRows: 12, changeItems: 0 } }), /changes page has 0 items/);
+  mustFailWith("job changes page 1501 ms", evaluateCrawlRow({ ...changesRow, idleMs: 1501 }), /1501 ms > 1500 ms budget/);
+  mustFailWith("job changes page TODO", evaluateCrawlRow({ ...changesRow, text: "TODO wire the list" }), /banned "TODO"/);
+  mustFailWith("job changes page HTTP 500", evaluateCrawlRow({ ...changesRow, status: 500 }), /navigation HTTP 500/);
   assert.equal(drillItemCount(big), 16);
   for (const l of wentGreen) console.log(l);
   assert.deepEqual(wentGreen, [], `${wentGreen.length} drill-down must-fail case(s) passed`);
@@ -1009,6 +1228,24 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
     const abortedOk = await step(five({ serverMs: 700, postFailAt: 100, postFailText: "net::ERR_ABORTED" }));
     mustPass("runResetTimeStep: reset POST net::ERR_ABORTED then ready (no fail-fast)", verdict(abortedOk));
     assert.deepEqual(abortedOk.values, [700, 700, 700, 700, 700], JSON.stringify(abortedOk));
+    assert.ok(!/net::ERR_ABORTED/.test(abortedOk.detail), abortedOk.detail);
+  }
+  {
+    // Abort, and the page never navigates / never becomes ready. The ignore stays; the timeout reason names the abort.
+    const dead = await step(five({ serverMs: 700, postFailAt: 100, postFailText: "net::ERR_ABORTED", seededAt: Infinity, urlAt: Infinity }));
+    mustFail("runResetTimeStep: reset POST net::ERR_ABORTED and never navigates", verdict(dead));
+    assert.equal(dead.values.length, 0, JSON.stringify(dead));
+    const deadHits = dead.failures.filter((f) => /^reset \d+ failed:/.test(f));
+    assert.equal(deadHits.length, 5, JSON.stringify(dead.failures));
+    assert.ok(deadHits.every((f) => /reset POST \/app net::ERR_ABORTED at \d+ ms, then not ready after 20000 ms \(url \/app, seeded-at unchanged, main visible, 4\/4 job rows\)/.test(f)), JSON.stringify(dead.failures));
+  }
+  {
+    const changed = await step(five({ serverMs: 700, postFailAt: 100, postFailText: "net::ERR_NETWORK_CHANGED", seededAt: Infinity }));
+    mustFail("runResetTimeStep: reset POST net::ERR_NETWORK_CHANGED fails fast", verdict(changed));
+    const hits = changed.failures.filter((f) => /^reset \d+ failed:/.test(f));
+    assert.equal(hits.length, 5, JSON.stringify(changed.failures));
+    assert.ok(hits.every((f) => /reset failed fast at \d+ ms: reset POST \/app failed: net::ERR_NETWORK_CHANGED/.test(f)), JSON.stringify(changed.failures));
+    assert.ok(!changed.failures.some((f) => /after 20000 ms/.test(f)), "NETWORK_CHANGED must not wait for the timeout");
   }
   {
     const hard = await step(five({ serverMs: 700, postFailAt: 100, postFailText: "net::ERR_CONNECTION_RESET", seededAt: Infinity }));
@@ -1526,13 +1763,142 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   assert.deepEqual(unmapped.prs, []);
   assert.equal(unmapped.detail, "no file map for this check");
 
+  const cssOnly = [{ number: 25, sha: "a".repeat(40), subject: "type scale (#25)", files: ["v5/src/app/globals.css"] }];
+  for (const [name, text] of [
+    ["clipped table header", 'pm@1280 /app: clipped table header "Actual"'],
+    ["tap target", "foreman@320 /app: tap target button 20×20px < 44×44 (\"Go\")"],
+    ["document scrollWidth", overflow],
+  ]) {
+    const hit = attributeFailure(text, cssOnly);
+    assert.deepEqual(hit.prs, [25], `${name} must name the globals.css PR; got ${JSON.stringify(hit)}`);
+    assert.ok(!hit.prs.includes(31));
+  }
+  const cssTrace = attributeChecks([{ name: "nav crawl", ok: false, detail: 'pm@1280 /app: clipped table header "Actual"' }], cssOnly);
+  assert.match(cssTrace[0].detail, /PR #25$/);
+  mustFail("clipped failure traced to the PR that only changed globals.css", ["PR #25"]);
+  results.push("FAILS as expected: clipped table header, tap target, and document scrollWidth name PR #25 when only globals.css changed");
+
   const parsed = parseRcMerges(`${"e".repeat(40)}\tMerge pull request #24 from org/branch\n${"f".repeat(40)}\tnotes with no number\nnot-a-sha\tphone overflow (#9)\n${"1".repeat(40)}\tphone overflow (#18)\n`);
   assert.deepEqual(parsed.map((m) => m.number), [24, 18]);
 
   const added = [{ tag: "0016_rc", when: 16 }];
-  const clean = [{ tag: "0015", when: 15 }, { tag: "0016_rc", when: 16 }];
+  const clean = [{ idx: 15, tag: "0015", when: 15 }, { idx: 16, tag: "0016_rc", when: 16 }];
   assert.equal(journalAppliesCleanly(clean), true);
   assert.equal(journalAppliesCleanly([{ when: 20 }, { when: 10 }]), false);
+  const outOfOrder = [
+    { idx: 20, tag: "0020_schedule_activities", when: 1793030000000 },
+    { idx: 23, tag: "0023_later", when: 1793060000000 },
+    { idx: 21, tag: "0021_skipped", when: 1793040000000 },
+  ];
+  const skipped = journalSkipFailures(outOfOrder);
+  assert.ok(skipped.includes("0021 would be skipped"), JSON.stringify(skipped));
+  mustFail("journal ordered 0020, 0023, 0021", skipped.filter((f) => f === "0021 would be skipped"));
+  assert.deepEqual(RESERVED_GAPS, ["0022"]);
+  const gap = [
+    { idx: 20, tag: "0020_schedule_activities", when: 1793030000000 },
+    { idx: 23, tag: "0023_later", when: 1793060000000 },
+  ];
+  const unreserved = journalSkipFailures(gap);
+  mustFail("unreserved journal gap", unreserved);
+  assert.deepEqual(unreserved, ["0021 is an unreserved gap"]);
+  const reservedGap = [
+    { idx: 21, tag: "0021_before_gap", when: 1 },
+    { idx: 23, tag: "0023_after_gap", when: 2 },
+  ];
+  mustPass("reserved journal gap 0022", journalSkipFailures(reservedGap));
+  const equalWhen = [
+    { idx: 4, tag: "0004_a", when: 100 },
+    { idx: 5, tag: "0005_b", when: 100 },
+  ];
+  const equalWhenFails = journalSkipFailures(equalWhen);
+  mustFail("equal journal when would be skipped", equalWhenFails);
+  assert.deepEqual(equalWhenFails, ["0005 would be skipped"]);
+  const fallingIdx = [
+    { idx: 21, tag: "0021_later", when: 1 },
+    { idx: 20, tag: "0020_earlier", when: 2 },
+  ];
+  const falling = journalSkipFailures(fallingIdx);
+  mustFail("journal idx is not strictly rising", falling);
+  assert.deepEqual(falling, ["0020 idx is not strictly rising"]);
+  const dupTag = [
+    { idx: 7, tag: "0007_same", when: 1 },
+    { idx: 7, tag: "0007_same", when: 2 },
+  ];
+  mustFail("duplicate journal tag", journalSkipFailures(dupTag).filter((f) => /duplicate tag /.test(f)));
+  const dupIdx = [
+    { idx: 8, tag: "0008_one", when: 1 },
+    { idx: 8, tag: "0008_two", when: 2 },
+  ];
+  mustFail("duplicate journal idx", journalSkipFailures(dupIdx).filter((f) => /duplicate idx /.test(f)));
+  const prefixMiss = [{ idx: 9, tag: "0010_wrong", when: 1 }];
+  const prefixFails = journalSkipFailures(prefixMiss);
+  mustFail("journal tag prefix does not match idx", prefixFails);
+  assert.deepEqual(prefixFails, ["0010 tag prefix 0010 does not match idx 0009"]);
+  const appliedAll = outOfOrder.map((e) => e.tag);
+  const orderFails = evaluateAppliedJournal({ journal: outOfOrder, statusLabel: appliedAll.join(", "), healthMigrations: appliedAll });
+  assert.ok(orderFails.some((f) => f === "0021 would be skipped"), JSON.stringify(orderFails));
+  const missingStatus = evaluateAppliedJournal({
+    journal: [{ tag: "0020_schedule_activities", when: 1793030000000 }, { tag: "0019_crews_contract", when: 1793020000000 }],
+    statusLabel: "0019_crews_contract",
+    healthMigrations: ["0019_crews_contract", "0020_schedule_activities"],
+  });
+  assert.ok(missingStatus.some((f) => /0020_schedule_activities is not applied/.test(f)), JSON.stringify(missingStatus));
+  assert.ok(missingStatus.some((f) => /0020 would be skipped|0019 would be skipped/.test(f)) || missingStatus.some((f) => /not applied/.test(f)));
+  const statusOnly = evaluateAppliedJournal({
+    journal: [{ tag: "0020_schedule_activities", when: 1793030000000 }],
+    statusLabel: "0019_crews_contract",
+    healthMigrations: ["0020_schedule_activities"],
+  });
+  mustFail("/status list missing 0020_schedule_activities", statusOnly);
+  assert.ok(statusOnly.some((f) => /0020_schedule_activities is not applied on \/status/.test(f)), JSON.stringify(statusOnly));
+  const extra = evaluateAppliedJournal({
+    journal: [{ tag: "0020_schedule_activities", when: 1793030000000 }],
+    statusLabel: "0020_schedule_activities, 0099_extra",
+    healthMigrations: ["0020_schedule_activities"],
+  });
+  assert.ok(extra.some((f) => /\/status applied tag 0099_extra is not in the journal/.test(f)), JSON.stringify(extra));
+  const healthMiss = evaluateAppliedJournal({
+    journal: [{ tag: "0020_schedule_activities", when: 1793030000000 }],
+    statusLabel: "0020_schedule_activities",
+    healthMigrations: [],
+  });
+  assert.ok(healthMiss.some((f) => /0020_schedule_activities is not applied on \/health/.test(f)), JSON.stringify(healthMiss));
+  assert.deepEqual(evaluateAppliedJournal({ journal: gap, statusLabel: gap.map((e) => e.tag).join(", "), healthMigrations: gap.map((e) => e.tag) }), ["0021 is an unreserved gap"]);
+  assert.deepEqual(evaluateAppliedJournal({ journal: reservedGap, statusLabel: reservedGap.map((e) => e.tag).join(", "), healthMigrations: reservedGap.map((e) => e.tag) }), []);
+  const one = [{ idx: 0, tag: "0000_init", when: 1 }];
+  const unread = evaluateAppliedJournal({ readError: "journal at abc could not be read: git show failed", journal: one, statusLabel: "0000_init", healthMigrations: ["0000_init"] });
+  mustFail("unreadable journal", unread);
+  assert.deepEqual(unread, ["journal at abc could not be read: git show failed"]);
+  const noStatus = evaluateAppliedJournal({ journal: one, statusLabel: null, healthMigrations: ["0000_init"] });
+  mustFail("missing /status migrations label", noStatus.filter((f) => f === "/status applied migrations are missing"));
+  assert.deepEqual(noStatus, ["/status applied migrations are missing"]);
+  const noHealth = evaluateAppliedJournal({ journal: one, statusLabel: "0000_init" });
+  mustFail("/health without migrations", noHealth.filter((f) => f === "/health applied migrations are missing"));
+  assert.deepEqual(noHealth, ["/health applied migrations are missing"]);
+  const unavail = evaluateAppliedJournal({ journal: one, statusLabel: "unavailable", healthMigrations: "unavailable" });
+  mustFail("applied migrations unavailable", unavail.filter((f) => /applied migrations are unavailable/.test(f)));
+  assert.deepEqual(unavail, ["/status applied migrations are unavailable", "/health applied migrations are unavailable"]);
+  const headJournal = JSON.parse(execFileSync("git", ["show", "HEAD:v5/drizzle/meta/_journal.json"], { cwd: path.resolve(here, "../../.."), encoding: "utf8" }));
+  assert.deepEqual(journalSkipFailures(headJournal.entries), []);
+  const headTags = headJournal.entries.map((e) => e.tag);
+  assert.deepEqual(evaluateAppliedJournal({ journal: headJournal.entries, statusLabel: headTags.join(", "), healthMigrations: headTags }), []);
+  const twentyTwo = Array.from({ length: 22 }, (_, i) => ({
+    idx: i,
+    tag: `${String(i).padStart(4, "0")}_no_gap`,
+    when: 1_700_000_000_000 + i,
+  }));
+  const tags22 = twentyTwo.map((e) => e.tag);
+  assert.equal(twentyTwo.length, 22);
+  assert.deepEqual(journalSkipFailures(twentyTwo), []);
+  mustPass("22-entry journal with no gaps", evaluateAppliedJournal({ journal: twentyTwo, statusLabel: tags22.join(", "), healthMigrations: tags22 }));
+  results.push("passes: HEAD journal applies with no skipped entries when every tag is applied; entry count and last tag are not pinned; reserved gap 0022 is allowed; an unreserved gap fails; 0021 out of order would be skipped; a /status list missing 0020 is not applied");
+  const verifyJournal = readFileSync(path.join(here, "verify.mjs"), "utf8");
+  assert.match(verifyJournal, /evaluateAppliedJournal\(\{/);
+  assert.match(verifyJournal, /journal migrations applied in order/);
+  assert.match(verifyJournal, /!Array\.isArray\(entries\) \|\| entries\.length === 0/, "empty or missing journal must fail closed");
+  assert.match(verifyJournal, /journal at \$\{expectedFull\} is missing or empty/);
+  assert.doesNotMatch(verifyJournal, /\.entries \?\? \[\]/);
+  assert.doesNotMatch(verifyJournal, /if \(rc\) \{[^}]*status-migrations/s, "status-migrations is read on every run, not only --rc");
   assert.deepEqual(migrationsAdded([{ tag: "0015" }], clean).map((m) => m.tag), ["0016_rc"]);
   const notApplied = evaluateRcMigrations({ added, journal: clean, appliedLabel: "0015", healthOk: true });
   mustFail("rc migration is not applied", notApplied);
@@ -1551,7 +1917,8 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
     assert.ok(items.some((item) => item.section === section), `missing acceptance section ${section}`);
   }
   assert.equal(items.filter((item) => item.section === "5.0.4-f").length, 1);
-  assert.equal(items.find((item) => item.section === "5.0.4-f").title, "Checks for 5.0.4-f");
+  assert.equal(items.find((item) => item.section === "5.0.4-f").title, "Plan lines as cards on phones.");
+  assert.deepEqual(acceptanceItems("### Checks for 5.0.4-z\n\nA paragraph with no numbered titles.\n\n## Next\n"), [{ section: "5.0.4-z", title: "Checks for 5.0.4-z" }]);
   const pending = evaluateRcAcceptance(items, ["5.0.4-0"]);
   assert.ok(!pending.some((line) => line.startsWith("5.0.4-0:")));
   assert.ok(pending.some((line) => line.startsWith("5.0.4-a:") && line.includes("not executed")));
@@ -1581,6 +1948,18 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   const idle = buildRcChecks({ history, crawlRan: false, crawlFailures: [], migrationsLabel: "0015, 0016_rc", healthOk: true });
   assert.ok(idle.some((c) => c.name === "acceptance 5.0.4-0" && !c.ok && /not executed/.test(c.detail)));
   assert.ok(idle.some((c) => c.name === "ellipsis/clipping at ≤480" && !c.ok && /nav crawl did not run/.test(c.detail)));
+  const stripFail = 'pm@320 /app: job-strip element "I-5 Culvert 24-077" right 373 > clientWidth 320';
+  const stripRc = buildRcChecks({ history: { ...history, added: [] }, crawlRan: true, crawlFailures: [stripFail], migrationsLabel: "(none)", healthOk: true });
+  const stripItem = stripRc.find((c) => c.name === "acceptance 5.0.4-0");
+  assert.equal(stripItem.ok, false);
+  assert.match(stripItem.detail, /job-strip element "I-5 Culvert 24-077" right 373 > clientWidth 320/);
+  mustFail("acceptance 5.0.4-0 fails when a job-strip element is past clientWidth", [stripItem.detail]);
+  const missingStrip = "pm@320 /app: job-strip missing";
+  const missRc = buildRcChecks({ history: { ...history, added: [] }, crawlRan: true, crawlFailures: [missingStrip], migrationsLabel: "(none)", healthOk: true });
+  const missItem = missRc.find((c) => c.name === "acceptance 5.0.4-0");
+  assert.equal(missItem.ok, false);
+  assert.match(missItem.detail, /job-strip missing/);
+  mustFail("acceptance 5.0.4-0 fails when the job strip is missing", [missItem.detail]);
   const cleanCrawl = buildRcChecks({ history: { ...history, added: [] }, crawlRan: true, crawlFailures: [clip1280], migrationsLabel: "(none)", healthOk: true });
   assert.equal(cleanCrawl.find((c) => c.name === "acceptance 5.0.4-0").ok, true);
   assert.equal(cleanCrawl.find((c) => c.name === "ellipsis/clipping at ≤480").ok, true);
@@ -1672,6 +2051,153 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   results.push("passes: verify.mjs --rc refuses 5.0.2, 5.0.3, a short SHA, a disagreeing --commit, and production");
 }
 
+// ---- ConfirmDialog (PR #65): confirm only when present; a dialog that cannot be confirmed throws ----
+{
+  assert.equal(CONFIRM_DIALOG_ROLE, "alertdialog");
+  assert.equal(CONFIRM_DIALOG_CONFIRM, "confirm-dialog-confirm");
+  assert.equal(CONFIRM_DIALOG_CANCEL, "confirm-dialog-cancel");
+  const D = (o) => confirmDecision({ dialogVisible: false, settledVisible: false, elapsedMs: 0, budgetMs: 1000, hasSettled: true, ...o });
+  assert.equal(D({ dialogVisible: true }), "confirm");
+  assert.equal(D({ dialogVisible: true, settledVisible: true }), "confirm", "dialog wins over settled");
+  assert.equal(D({ dialogVisible: true, elapsedMs: 5000 }), "confirm");
+  assert.equal(D({ settledVisible: true }), "settled");
+  assert.equal(D({ settledVisible: true, hasSettled: false }), "wait", "no settled locator: settled is ignored");
+  assert.equal(D({ elapsedMs: 999 }), "wait");
+  assert.equal(D({ elapsedMs: 1000 }), "timeout");
+  assert.equal(D({ elapsedMs: 1000, hasSettled: false }), "absent");
+
+  // Fake page on a fake clock. dialogAt / settledAt: ms after the click when each becomes visible.
+  const fake = ({ dialogAt = null, settledAt = null, confirm = "ok", hides = true, visibleThrows = [] } = {}) => {
+    let t = 0;
+    let closed = false;
+    let polls = 0;
+    const calls = { confirm: 0, cancel: 0, waitHidden: 0 };
+    const dialog = {
+      isVisible: async () => {
+        const err = visibleThrows[polls++];
+        if (err) throw new Error(err);
+        return dialogAt !== null && t >= dialogAt && !closed;
+      },
+      getByTestId: (id) => ({
+        click: async () => {
+          if (id === CONFIRM_DIALOG_CANCEL) calls.cancel++;
+          if (id !== CONFIRM_DIALOG_CONFIRM) return;
+          calls.confirm++;
+          if (confirm === "throw") throw new Error("locator.click: Timeout 30000ms exceeded.\n  waiting for getByTestId('confirm-dialog-confirm')");
+          if (hides) closed = true;
+        },
+      }),
+      waitFor: async ({ state }) => {
+        calls.waitHidden++;
+        if (state === "hidden" && (closed || dialogAt === null)) return;
+        throw new Error("locator.waitFor: Timeout 30000ms exceeded.");
+      },
+    };
+    const page = {
+      getByRole: (role) => {
+        assert.equal(role, "alertdialog");
+        return dialog;
+      },
+    };
+    const settled = { isVisible: async () => settledAt !== null && t >= settledAt };
+    return { page, settled, calls, clock: { now: () => t, sleep: async (ms) => { t += ms; } }, at: () => t };
+  };
+  const opts = (f, o = {}) => ({ timeout: 30000, ...f.clock, ...o });
+
+  // Main before #65: the click posts, the approved card shows, the confirm button is never clicked.
+  let f = fake({ settledAt: 400 });
+  let r = await confirmIfDialog(f.page, opts(f, { settled: f.settled }));
+  assert.deepEqual([r.dialog, r.outcome, f.calls.confirm, f.calls.waitHidden], [false, "settled", 0, 0]);
+  assert.equal(r.waitedMs, 400);
+
+  // #65: the dialog opens, confirm is clicked exactly once, then the dialog must hide.
+  f = fake({ dialogAt: 200 });
+  r = await confirmIfDialog(f.page, opts(f, { settled: f.settled }));
+  assert.deepEqual([r.dialog, f.calls.confirm, f.calls.cancel, f.calls.waitHidden], [true, 1, 0, 1]);
+
+  // Both visible on the same poll (dialog over an already-updated card): still confirm.
+  f = fake({ dialogAt: 100, settledAt: 100 });
+  r = await confirmIfDialog(f.page, opts(f, { settled: f.settled }));
+  assert.deepEqual([r.dialog, f.calls.confirm], [true, 1]);
+
+  // A dialog that appears but whose confirm click fails must throw, never fall through.
+  f = fake({ dialogAt: 100, confirm: "throw" });
+  await assert.rejects(confirmIfDialog(f.page, opts(f, { settled: f.settled })), /ConfirmDialog appeared but its confirm click failed: locator\.click: Timeout/);
+  assert.equal(f.calls.confirm, 1);
+
+  // Confirm clicked but the dialog stays open: throw.
+  f = fake({ dialogAt: 100, hides: false });
+  await assert.rejects(confirmIfDialog(f.page, opts(f, { settled: f.settled })), /confirm was clicked, but the dialog did not hide/);
+
+  // Settled given, neither the dialog nor the post within the timeout: throw (the #65 30 s timeout, named).
+  f = fake();
+  await assert.rejects(confirmIfDialog(f.page, opts(f, { settled: f.settled, timeout: 1500 })), /neither the dialog nor the posted state appeared within 1500 ms/);
+  assert.equal(f.calls.confirm, 0);
+
+  // No settled locator: a bounded grace wait, then absent (the caller's own wait proves the post).
+  f = fake();
+  r = await confirmIfDialog(f.page, opts(f));
+  assert.deepEqual([r.dialog, r.outcome], [false, "absent"]);
+  assert.ok(r.waitedMs >= CONFIRM_GRACE_MS && r.waitedMs < CONFIRM_GRACE_MS + 200, `grace wait ${r.waitedMs} ms`);
+  f = fake({ dialogAt: 1500 });
+  r = await confirmIfDialog(f.page, opts(f));
+  assert.deepEqual([r.dialog, f.calls.confirm], [true, 1], "a dialog inside the grace window is confirmed");
+
+  // A read that throws mid-navigation is one not-visible poll; a strict-mode violation is rethrown.
+  f = fake({ dialogAt: 0, visibleThrows: ["Execution context was destroyed"] });
+  r = await confirmIfDialog(f.page, opts(f, { settled: f.settled }));
+  assert.deepEqual([r.dialog, f.calls.confirm], [true, 1]);
+  f = fake({ dialogAt: 0, visibleThrows: ["strict mode violation: getByRole('alertdialog') resolved to 2 elements"] });
+  await assert.rejects(confirmIfDialog(f.page, opts(f, { settled: f.settled })), /strict mode violation/);
+
+  // watchForDialog alone never clicks anything (the must-fail probes use it to leave the dialog open).
+  f = fake({ dialogAt: 300 });
+  const w = await watchForDialog(f.page, opts(f, { settled: f.settled }));
+  assert.deepEqual([w.outcome, w.waitedMs, f.calls.confirm, f.calls.cancel], ["dialog", 300, 0, 0]);
+
+  // Every skill drive that clicks a confirmed action calls confirmIfDialog right after the click.
+  const TRIGGER = /co-(approve|reject|void)\b|remove-plan-line|approve-report|return-report|name: \/\^(Approve|Reject|Void|Remove)\$\/|name: "(Approve report|Return to foreman|Remove|Reject|Void)"/;
+  const drives = readdirSync(here).filter((n) => n.endsWith(".mjs") && !n.endsWith(".test.mjs") && n !== "confirm-dialog.mustfail.mjs" && n !== "confirm-dialog.mjs");
+  let triggers = 0;
+  for (const name of drives) {
+    const lines = readFileSync(path.join(here, name), "utf8").split("\n");
+    lines.forEach((line, i) => {
+      if (!TRIGGER.test(line) || !line.includes(".click(")) return;
+      triggers++;
+      const next = lines.slice(i + 1, i + 4).join("\n");
+      assert.match(next, /await confirmIfDialog\(page,/, `${name}:${i + 1} clicks a confirmed action without confirmIfDialog`);
+    });
+  }
+  assert.ok(triggers >= 1, "the CO-001 approve drive in numbers.mjs is found by the trigger scan");
+  const numbersSrc = readFileSync(path.join(here, "numbers.mjs"), "utf8");
+  assert.match(
+    numbersSrc,
+    /await card\.getByRole\("button", \{ name: \/\^Approve\$\/ \}\)\.click\(\);\n.*\n    await confirmIfDialog\(page, \{ settled: byLabel\(page\.locator\('\[data-testid="co-card"\]\[data-status="approved"\]'\)\)\.first\(\), timeout: T \}\);\n    await byLabel\(page\.locator\('\[data-testid="co-card"\]\[data-status="approved"\]'\)\)\.first\(\)\.waitFor\(\{ timeout: T \}\);/,
+  );
+  results.push(`passes: confirmIfDialog confirms only a present ConfirmDialog, throws when confirm fails or the dialog stays, ${triggers} confirmed-action click(s) in the drives call it`);
+}
+
+// ---- every skill test is named in the Run-it block and in a ci.yml job ----
+{
+  const repo = path.resolve(here, "../../..");
+  const skill = readFileSync(path.join(here, "SKILL.md"), "utf8");
+  const runIt = skill.split("## Run it")[1]?.split(/^## /m)[0] ?? "";
+  const ci = readFileSync(path.join(repo, ".github/workflows/ci.yml"), "utf8");
+  const tests = readdirSync(here).filter((name) => name.endsWith(".test.mjs")).sort();
+  assert.ok(tests.includes("stress-seed-mustfail.test.mjs"));
+  assert.ok(runIt.includes("stress-seed-mustfail.test.mjs"), "Run-it must list stress-seed-mustfail");
+  assert.match(skill, /verify-v5 must-fail browser/);
+  assert.match(skill, /verify-v5-mustfail/);
+  assert.doesNotMatch(skill, /verify-v5-skill` job runs it \(with the crawl and portfolio must-fail files\)/);
+  for (const name of tests) {
+    assert.ok(runIt.includes(name), `${name} must be named in the SKILL.md Run-it block`);
+    assert.ok(ci.includes(name), `${name} must be named in a ci.yml job`);
+  }
+  assert.match(skill, /pass \(stale/);
+  assert.match(skill, /nothing may create, start, or stop a container/);
+  results.push(`passes: ${tests.length} skill tests are named in Run-it and in ci.yml; stale ci-gate and staging run conditions are documented`);
+}
+
 for (const line of results) console.log(line);
 console.log(`ok: checks.test.mjs (${results.length} cases)`);
 
@@ -1686,4 +2212,185 @@ console.log(`ok: checks.test.mjs (${results.length} cases)`);
   assert.match(docker, /fonts-dejavu-core/);
   assert.match(docker, /faketime/);
   console.log(`ok: Dockerfile pins playwright v${pw} by digest with fonts-dejavu-core + faketime`);
+}
+
+// ---- Before/After gate (before-after.mjs; Joshua's rule, 2026-10-27) ----
+// No network: images come from a fake fetch, the PR from a fake gh.
+{
+  const { evaluateBeforeAfter, runBeforeAfterGate, parseBeforeAfter, imageSize, isUiPath, visualDiffFromReport } = await import("./before-after.mjs");
+  const png = (w, h) => {
+    const b = Buffer.alloc(33);
+    b.writeUInt32BE(0x89504e47, 0);
+    b.writeUInt32BE(0x0d0a1a0a, 4);
+    b.writeUInt32BE(13, 8);
+    b.write("IHDR", 12, "ascii");
+    b.writeUInt32BE(w, 16);
+    b.writeUInt32BE(h, 20);
+    return b;
+  };
+  const IMG = {
+    "https://img.test/app-before.png": png(390, 844),
+    "https://img.test/app-after.png": png(390, 844),
+    "https://img.test/app-after-tall.png": png(390, 900),
+    "https://img.test/job-before.png": png(1280, 800),
+    "https://img.test/job-after.png": png(1280, 800),
+  };
+  const fakeFetch = async (url) => {
+    const bytes = IMG[url];
+    return bytes
+      ? { ok: true, status: 200, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) }
+      : { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  const gate = (body, files = ["v5/src/app/app/page.tsx"], visual = null) =>
+    runBeforeAfterGate({ pr: 1, visual, fetchImpl: fakeFetch, gh: () => JSON.stringify({ body, files: files.map((path) => ({ path })) }) });
+  const pair = (label, b, a) => `![Before: ${label}](https://img.test/${b})\n![After: ${label}](https://img.test/${a})`;
+  const head = "## Summary\nChange.\n\n## Before / After\n";
+  const tail = "\n\n## Test plan\n- ran it\n";
+
+  const mustFail = {
+    "no section": [`## Summary\nChange.${tail}`, /no `## Before \/ After` section/],
+    "empty section": [`${head}\n<!-- add shots -->\n${tail}`, /section is empty/],
+    "before with no after": [`${head}![Before: /app · pm · 390×844 · light](https://img.test/app-before.png)${tail}`, /before "\/app · pm · 390×844 · light" has no after/],
+    "mismatched sizes": [`${head}${pair("/app · pm · 390×844 · light", "app-before.png", "app-after-tall.png")}${tail}`, /sizes differ: before 390×844, after 390×900/],
+    "labels mismatch in a pair": [
+      `${head}![Before: /app · pm · 390×844 · light](https://img.test/app-before.png)\n![After: /app · pm · 390×844 · dark](https://img.test/app-after.png)${tail}`,
+      /labels differ in theme/,
+    ],
+    "label without theme": [`${head}${pair("/app · pm · 390×844", "app-before.png", "app-after.png")}${tail}`, /does not state the theme/],
+    "unfetchable image": [`${head}${pair("/app · pm · 390×844 · light", "app-before.png", "gone.png")}${tail}`, /can't be fetched: HTTP 404/],
+    "no visual change without a reason": [`${head}No visual change${tail}`, /has no reason on its line or the lines after it/],
+  };
+  for (const [name, [body, re]] of Object.entries(mustFail)) {
+    const r = await gate(body);
+    assert.equal(r.pass, false, `before/after must-fail "${name}" passed`);
+    assert.ok(r.failures.some((x) => re.test(x)), `before/after "${name}": ${JSON.stringify(r.failures)}`);
+    console.log(`ok: before/after must-fail ${name}`);
+  }
+  // A false "No visual change" on a UI diff: the 0 px visual run shows a diff -> FAIL, verdict contradicted.
+  {
+    const body = `${head}No visual change: refactor only.${tail}`;
+    const report = { suites: [{ file: "visual.spec.ts", specs: [{ title: "app phone light", file: "visual.spec.ts", tests: [{ status: "unexpected" }] }] }] };
+    const r = await gate(body, ["v5/src/components/job-strip.tsx"], visualDiffFromReport(report));
+    assert.equal(r.pass, false);
+    assert.equal(r.verdict, "contradicted");
+    assert.ok(r.failures.some((x) => /CONTRADICTED.*1 snapshot\(s\) differ: app phone light/.test(x)), JSON.stringify(r.failures));
+    const r2 = await gate(body, ["v5/src/app/globals.css"], { ran: true, diffPixels: 12, diff: true });
+    assert.equal(r2.verdict, "contradicted");
+    const r4 = await gate(`${head}No visual change: refactor only.\n\`\`\`\ntests ok\n\`\`\`${tail}`, ["v5/src/app/app/page.tsx"], { ran: true, diffPixels: 3, diff: true });
+    assert.equal(r4.verdict, "contradicted", "a code block next to the claim must not hide the contradiction");
+    const r3 = await gate(body, ["v5/src/app/app/page.tsx"], null);
+    assert.equal(r3.pass, false, "UI-touching No visual change with no visual run must not pass");
+    console.log("ok: before/after must-fail false No visual change on a UI diff (contradicted)");
+  }
+  // Valid fixtures that must PASS.
+  {
+    const r = await gate(`${head}${pair("/app · pm · 390×844 · light", "app-before.png", "app-after.png")}\n\n${pair("/app/jobs/25-031 · superintendent · 1280x800 · dark", "job-before.png", "job-after.png")}${tail}`);
+    assert.deepEqual(r.failures, []);
+    assert.equal(r.verdict, "pass");
+    console.log("ok: before/after valid labeled image pairs pass");
+    const r2 = await gate(`${head}Non-UI change. checks.test before:\n\`\`\`\nnot ok\n\`\`\`\nafter:\n\`\`\`\nok\n\`\`\`${tail}`, [".cursor/skills/verify-v5/checks.mjs"]);
+    assert.deepEqual(r2.failures, []);
+    console.log("ok: before/after valid non-UI evidence passes");
+    const r3 = await gate(`${head}No visual change\nReason: server-only query change.${tail}`, ["v5/src/app/app/page.tsx"], { ran: true, diffPixels: 0, diff: false });
+    assert.deepEqual(r3.failures, []);
+    console.log("ok: before/after No visual change with a reason and a clean 0 px run passes");
+  }
+  // Lead re-review (2026-10-27 09:18): role in the label and the pair key; UI diffs need pairs or a confirmed claim;
+  // placeholders; reason only from the claim's line or after; fenced `# run` doesn't cut the section.
+  {
+    const UI = ["v5/src/app/app/page.tsx"];
+    const NONUI = [".cursor/skills/verify-v5/checks.mjs"];
+    const CLEAN = { ran: true, diffPixels: 0, diff: false };
+    const mf = async (name, body, files, visual, re) => {
+      const r = await gate(body, files, visual);
+      assert.equal(r.pass, false, `before/after must-fail "${name}" passed: ${JSON.stringify(r)}`);
+      const hit = r.failures.find((x) => re.test(x));
+      assert.ok(hit, `before/after "${name}" must fail with ${re}; got ${JSON.stringify(r.failures)}`);
+      console.log(`ok: before/after must-fail ${name} → ${hit}`);
+    };
+    const ok = async (name, body, files, visual) => {
+      const r = await gate(body, files, visual);
+      assert.deepEqual(r.failures, [], `before/after "${name}" must pass; got ${JSON.stringify(r.failures)}`);
+      console.log(`ok: before/after passes: ${name}`);
+    };
+    const ev = "Before:\n```\nnot ok 3 - money clip\n```\nAfter:\n```\nok 3 - money clip\n```";
+    // 1. UI diff: only labeled pairs or a 0 px-confirmed claim.
+    await mf("UI diff with only a code block", `${head}${ev}${tail}`, UI, null, /touches UI .* but gives only code blocks or links/);
+    await mf("UI diff with only a plain link", `${head}Before and After: https://github.com/jgarrison929/pitbull/actions/runs/1${tail}`, UI, null, /touches UI .* but gives only code blocks or links/);
+    await mf("UI diff with an unlabeled [shot](png) link", `${head}Before / After: [shot](https://img.test/app-after.png)${tail}`, UI, null, /touches UI .* but gives only code blocks or links/);
+    await mf("UI diff with a code block, even with a clean 0 px run", `${head}${ev}${tail}`, UI, CLEAN, /touches UI .* but gives only code blocks or links/);
+    await ok("UI diff with labeled pairs (role included)", `${head}${pair("/app · foreman · 390×844 · light", "app-before.png", "app-after.png")}${tail}`, UI, null);
+    await ok("UI diff with No visual change + reason + clean 0 px run", `${head}No visual change: server-only query.${tail}`, UI, CLEAN);
+    // 2. Role required and part of the pair key.
+    await mf("label without a role", `${head}${pair("/app · 390×844 · light", "app-before.png", "app-after.png")}${tail}`, UI, null, /label does not state the role/);
+    await mf("pair whose roles differ", `${head}![Before: /app · pm · 390×844 · light](https://img.test/app-before.png)\n![After: /app · foreman · 390×844 · light](https://img.test/app-after.png)${tail}`, UI, null, /labels differ in role/);
+    await mf("role only inside the page path (/app/pm) is not a role", `${head}${pair("/app/pm · 390×844 · light", "app-before.png", "app-after.png")}${tail}`, UI, null, /label does not state the role/);
+    await ok("two pairs, same page/viewport/theme, different roles, interleaved", `${head}![Before: /app · pm · 390×844 · light](https://img.test/app-before.png)\n![Before: /app · executive · 390×844 · light](https://img.test/app-before.png)\n![After: /app · executive · 390×844 · light](https://img.test/app-after.png)\n![After: /app · pm · 390×844 · light](https://img.test/app-after.png)${tail}`, UI, null);
+    // 3. Placeholders.
+    await mf("empty code block", `${head}Before:\n\`\`\`\n\`\`\`\nAfter:\n\`\`\`\nok 3\n\`\`\`${tail}`, NONUI, null, /code block 1 is a placeholder \(empty\)/);
+    await mf("code block with only TODO", `${head}Before:\n\`\`\`\nnot ok 3\n\`\`\`\nAfter:\n\`\`\`\nTODO\n\`\`\`${tail}`, NONUI, null, /code block 2 is a placeholder \("TODO"\)/);
+    await mf("bare example.com link", `${head}Before and After: https://example.com${tail}`, NONUI, null, /link https:\/\/example\.com is a placeholder/);
+    await mf("evidence that doesn't name Before and After", `${head}Test output:\n\`\`\`\nok 3\n\`\`\`${tail}`, NONUI, null, /evidence does not name Before or After/);
+    await mf("No visual change: TBD", `${head}No visual change: TBD${tail}`, NONUI, null, /reason "TBD" is a placeholder/);
+    await mf("No visual change + Reason: TODO on the next line", `${head}No visual change\nReason: TODO${tail}`, NONUI, null, /reason "Reason: TODO" is a placeholder/);
+    await mf("No visual change reason borrowed from the line above", `${head}Server-only query change.\nNo visual change${tail}`, NONUI, null, /has no reason on its line or the lines after it/);
+    await ok("non-UI evidence naming Before and After with real output", `${head}${ev}${tail}`, NONUI, null);
+    await ok("non-UI evidence: a real CI link naming Before and After", `${head}Before: fails on main. After: https://github.com/jgarrison929/pitbull/actions/runs/1 passes.${tail}`, NONUI, null);
+    await ok("No visual change with the reason on the next line", `${head}No visual change\nReason: server-only query change.${tail}`, NONUI, null);
+    // 4. A `# run` comment inside a bash fence doesn't end the section.
+    const fenced = (afterBlock) => `${head}Before: https://github.com/jgarrison929/pitbull/actions/runs/1\n\`\`\`bash\n# run\nnode checks.test.mjs\n\`\`\`\nAfter:\n\`\`\`\n${afterBlock}\n\`\`\`${tail}`;
+    await mf("TODO block after a '# run' fence (section not cut)", fenced("TODO"), NONUI, null, /code block 2 is a placeholder \("TODO"\)/);
+    await ok("'# run' inside a bash fence keeps the After below it", fenced("ok 277"), NONUI, null);
+    assert.match(parseBeforeAfter(fenced("ok")).kind, /evidence/);
+    console.log("ok: before/after section skips headings inside fenced code");
+  }
+  // Cursor cloud-agent footer (#70, #82, #83 real bodies): the section ends at the body-end marker and only the two
+  // cursor.com "Open in" badges are dropped.
+  const FOOTER = '<!-- CURSOR_AGENT_PR_BODY_END -->\n\n<div><a href="https://cursor.com/agents/bc-1?cursor_ref=pr_footer&cursor_cta=open_in_web"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/assets/images/open-in-web-dark.png"><source media="(prefers-color-scheme: light)" srcset="https://cursor.com/assets/images/open-in-web-light.png"><img alt="Open in Web" width="114" height="28" src="https://cursor.com/assets/images/open-in-web-dark.png"></picture></a>&nbsp;<a href="https://cursor.com/background-agent?bcId=bc-1&cursor_ref=pr_footer&cursor_cta=open_in_cursor"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/assets/images/open-in-cursor-dark.png"><source media="(prefers-color-scheme: light)" srcset="https://cursor.com/assets/images/open-in-cursor-light.png"><img alt="Open in Cursor" width="131" height="28" src="https://cursor.com/assets/images/open-in-cursor-dark.png"></picture></a>&nbsp;</div>\n\n';
+  const body70 = `## Summary\nJob page TTFB.\n\n## Before / After\n\nNo visual change — server query/pool and job-page load timing only. No new screens.\n\n### Burst metrics\n\n| | TTFB p50 / p95 / max |\n|--|--:|\n| Before (main \`1381687\`) | 33 / **55** / 75 |\n| After (this head) | 32 / **63** / 91 |\n${FOOTER}`;
+  {
+    const r = await gate(body70, ["v5/src/app/app/jobs/[number]/page.tsx", "v5/src/components/app/cost-table.tsx"], { ran: true, diffPixels: 0, diff: false });
+    assert.deepEqual(r.failures, [], `a #70-shaped body with the Cursor footer and a clean 0 px run must pass; got ${JSON.stringify(r.failures)}`);
+    const r2 = await gate(body70, ["v5/src/server/jobs.ts"]);
+    assert.deepEqual(r2.failures, [], "the same body on a non-UI change passes");
+    const r3 = await gate(body70, ["v5/src/app/app/jobs/[number]/page.tsx"], null);
+    assert.ok(r3.failures.some((x) => /no visual run/.test(x)), "the footer fix does not loosen the strict No visual change rule");
+    console.log("ok: before/after #70-shaped body with the Cursor footer passes (clean 0 px run / non-UI); strict rule still applies");
+    const shot = `${head}Non-UI change, logs below.\n\`\`\`\nok\n\`\`\`\n![screenshot](https://img.test/app-after.png)\n${FOOTER}`;
+    const r4 = await gate(shot, [".cursor/skills/verify-v5/checks.mjs"]);
+    assert.ok(r4.failures.some((x) => /image "screenshot" is not labeled/.test(x)), `an unlabeled screenshot beside the footer must FAIL; got ${JSON.stringify(r4.failures)}`);
+    assert.ok(!r4.failures.some((x) => /Open in/.test(x)), "the Cursor badges are not reported");
+    console.log("ok: before/after must-fail unlabeled screenshot next to the Cursor footer");
+    const lookalike = `${head}No visual change: docs only.\n<div><a href="https://shields.io/x"><img alt="Open in Web" src="https://img.shields.io/badge/open-web.png"></a></div>${tail}`;
+    const r5 = await gate(lookalike, ["docs/x.md"]);
+    assert.ok(r5.failures.some((x) => /image "Open in Web" is not labeled/.test(x)), `a lookalike badge from another host is not exempt; got ${JSON.stringify(r5.failures)}`);
+    const inside = `${head}![Open in Cursor](https://cursor.com/assets/images/open-in-cursor-dark.png)\n${tail}`;
+    assert.ok((await gate(inside, ["docs/x.md"])).failures.some((x) => /"Open in Cursor" is not labeled/.test(x)), "a bare markdown image of the badge is not the footer");
+    console.log("ok: before/after must-fail lookalike badges (other host, bare markdown image) are not exempt");
+  }
+  // CLI exit codes: FAIL and CONTRADICTED exit 1, PASS exits 0 (--pr-json reads a saved gh pr view).
+  {
+    const { spawnSync } = await import("node:child_process");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "ba-cli-"));
+    const run = (body, files, extra = []) => {
+      const f = path.join(dir, `pr-${Math.random().toString(36).slice(2)}.json`);
+      writeFileSync(f, JSON.stringify({ body, files: files.map((p) => ({ path: p })) }));
+      return spawnSync(process.execPath, [path.join(here, "before-after.mjs"), "--pr-json", f, ...extra], { encoding: "utf8" });
+    };
+    const fail = run(`## Summary${tail}`, ["docs/x.md"]);
+    assert.equal(fail.status, 1, `CLI must exit 1 on FAIL; got ${fail.status} ${fail.stdout}`);
+    assert.match(fail.stdout, /Before\/After gate: FAIL/);
+    const contra = run(`${head}No visual change: refactor.${tail}`, ["v5/src/app/app/page.tsx"], ["--visual-diff-pixels", "5"]);
+    assert.equal(contra.status, 1);
+    assert.match(contra.stdout, /Before\/After gate: CONTRADICTED/);
+    const pass = run(body70, ["v5/src/server/jobs.ts"]);
+    assert.equal(pass.status, 0, `CLI must exit 0 on PASS; got ${pass.status} ${pass.stdout}`);
+    rmSync(dir, { recursive: true, force: true });
+    console.log("ok: before/after CLI exits 1 on FAIL and CONTRADICTED, 0 on PASS");
+  }
+  assert.equal(parseBeforeAfter("## Before / After\n").kind, "empty");
+  assert.deepEqual(imageSize(png(3, 4)), { width: 3, height: 4 });
+  assert.ok(isUiPath("v5/src/app/x.tsx") && isUiPath("v5/src/components/a.tsx") && isUiPath("v5/x.css") && isUiPath("v5/tests/e2e/visual.spec.ts-snapshots/a.png"));
+  assert.ok(!isUiPath("v5/src/server/x.ts") && !isUiPath(".cursor/skills/verify-v5/checks.mjs"));
+  assert.ok(evaluateBeforeAfter({ body: "x" }).failures.length === 1);
 }
