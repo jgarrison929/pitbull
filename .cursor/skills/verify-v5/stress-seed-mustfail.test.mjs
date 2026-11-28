@@ -23,7 +23,8 @@ import { parsePostgresUrl } from "./db-url.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, "../../../v5/package.json"));
-const postgres = require("postgres");
+// postgres.js v4 is ESM-only; Node require returns { default } (v3 exported the fn).
+const postgres = require("postgres").default;
 const script = path.join(here, "stress-seed.mjs");
 
 // ab"cd\ef: a quote and a backslash come out escaped in JSON (lead review on PR #20).
