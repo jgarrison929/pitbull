@@ -75,6 +75,7 @@ describe.skipIf(!db)("job page role gates (M5)", () => {
     const draftSpy = vi.spyOn(progress, "draftClaimForJob");
     const evSpy = vi.spyOn(data, "getJobEvControls");
     const crewsSpy = vi.spyOn(plans, "listCrews");
+    const activitiesSpy = vi.spyOn(plans, "listJobActivitiesForPicker");
     try {
       const element = await Job({
         params: Promise.resolve({ number: JOB }),
@@ -85,11 +86,13 @@ describe.skipIf(!db)("job page role gates (M5)", () => {
         draftCalls: draftSpy.mock.calls.length,
         evCalls: evSpy.mock.calls.length,
         crewsCalls: crewsSpy.mock.calls.length,
+        activitiesCalls: activitiesSpy.mock.calls.length,
       };
     } finally {
       draftSpy.mockRestore();
       evSpy.mockRestore();
       crewsSpy.mockRestore();
+      activitiesSpy.mockRestore();
     }
   }
 
@@ -98,6 +101,8 @@ describe.skipIf(!db)("job page role gates (M5)", () => {
     expect(calls.draftCalls).toBe(0);
     expect(calls.evCalls).toBe(0);
     expect(calls.crewsCalls).toBe(0);
+    // add-line picker is superintendent-only.
+    expect(calls.activitiesCalls).toBe(0);
   });
 
   it("M5: PM job page runs draftClaim and getJobEvControls", async () => {
@@ -106,11 +111,13 @@ describe.skipIf(!db)("job page role gates (M5)", () => {
     expect(calls.evCalls).toBeGreaterThan(0);
     // dailyPlan.create is superintendent-only — crews stay gated off for PM.
     expect(calls.crewsCalls).toBe(0);
+    expect(calls.activitiesCalls).toBe(0);
   });
 
   it("M5: superintendent job page runs listCrews (create-plan gate)", async () => {
     const calls = await renderAs(superintendent);
     expect(calls.crewsCalls).toBeGreaterThan(0);
     expect(calls.evCalls).toBeGreaterThan(0);
+    expect(calls.activitiesCalls).toBeGreaterThan(0);
   });
 });

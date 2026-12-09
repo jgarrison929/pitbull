@@ -11,7 +11,7 @@ import {
 } from "@/server/data";
 import { jobChanges } from "@/server/job-changes";
 import { jobPagePlanSurface } from "@/server/job-page-plans";
-import { listCrews } from "@/server/plans";
+import { listCrews, listJobActivitiesForPicker } from "@/server/plans";
 import {
   draftClaimForJob,
   getApprovalPendingByCostItem,
@@ -126,6 +126,10 @@ export async function loadJobPage(
     getApprovalPendingByCostItem(companyId, p.job.id),
     listChangeOrders(companyId, p.job.number),
     caps.canCreatePlan ? listCrews(companyId) : Promise.resolve([]),
+    // 5.1.0-d: add-line activity picker (superintendent add/remove only).
+    caps.canAddRemove
+      ? listJobActivitiesForPicker(companyId, p.job.id)
+      : Promise.resolve([]),
   ]);
 
   const pagePlans = await pagePlansP;
@@ -142,7 +146,15 @@ export async function loadJobPage(
   );
 
   const [
-    [changes, draftClaim, evControls, approvalPending, coData, crewRows],
+    [
+      changes,
+      draftClaim,
+      evControls,
+      approvalPending,
+      coData,
+      crewRows,
+      scheduleActivities,
+    ],
     reportedByPlan,
   ] = await Promise.all([siblingsP, reportedP]);
 
@@ -159,6 +171,7 @@ export async function loadJobPage(
     approvalPending,
     coData,
     crewRows,
+    scheduleActivities,
     reportedByPlan,
   };
 }

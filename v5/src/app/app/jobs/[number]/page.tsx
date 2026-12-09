@@ -68,6 +68,7 @@ export async function Job({
     approvalPending,
     coData,
     crewRows,
+    scheduleActivities,
     reportedByPlan,
   } = data;
   const {
@@ -240,6 +241,7 @@ export async function Job({
           jobNumber={p.job.number}
           canAddRemove={canAddRemove}
           costItems={canEdit || canAddRemove ? costItems : undefined}
+          activities={canAddRemove ? scheduleActivities : undefined}
           searchUrl={
             canEdit || canAddRemove
               ? `/app/jobs/${p.job.number}/cost-items/search`
