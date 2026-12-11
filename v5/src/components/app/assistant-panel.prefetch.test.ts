@@ -16,4 +16,14 @@ describe("AssistantPanel Open links", () => {
     expect(src).toMatch(/r\.args\.href/);
     expect(src).toMatch(/<a\b[\s\S]*href=\{r\.args\.href\}/);
   });
+
+  it("stretches that same link over the result card and lifts inner controls", () => {
+    expect(src).toMatch(
+      /after:absolute after:inset-0 after:content-\[''\]/,
+    );
+    expect(src).toMatch(/\[&_button\]:relative \[&_button\]:z-10/);
+    expect(src).toMatch(/\[&_input\]:relative \[&_input\]:z-10/);
+    expect(src).toMatch(/data-testid="action-open"/);
+    expect(src).toMatch(/data-testid="action-result"/);
+  });
 });

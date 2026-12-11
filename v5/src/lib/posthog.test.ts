@@ -61,6 +61,7 @@ describe("initPostHog", () => {
       api_host: "https://eu.i.posthog.com",
       disable_session_recording: true,
       capture_pageview: false,
+      capture_dead_clicks: true,
       person_profiles: "identified_only",
       session_recording: {
         maskAllInputs: true,

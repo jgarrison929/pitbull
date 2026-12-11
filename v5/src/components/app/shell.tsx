@@ -134,7 +134,13 @@ async function CompanyBadge() {
   const user = await requireUser();
   return (
     <div className="flex min-w-0 items-center gap-2 text-sm">
-      <span className="truncate font-medium">{user.companyName}</span>
+      <a
+        href="/app"
+        data-testid="company-name"
+        className="min-w-0 truncate rounded-sm font-medium underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      >
+        {user.companyName}
+      </a>
       <span className="hidden rounded bg-brand/25 px-1.5 py-0.5 text-[11px] font-medium sm:inline">
         Demo sandbox
       </span>

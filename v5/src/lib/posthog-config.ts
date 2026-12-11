@@ -153,6 +153,9 @@ export function postHogInitOptionsFromConfig(config: PostHogClientConfig) {
     person_profiles: "identified_only" as const,
     capture_pageview: false,
     capture_pageleave: true,
+    // Record clicks that hit non-interactive elements ($dead_click).
+    // Heatmaps already store deadclick points; this turns the event on.
+    capture_dead_clicks: true,
     // Autocapture on for clicks; ignore `value` attrs + before_send strip
     // so free-typed input contents never leave the browser in events.
     autocapture: {
