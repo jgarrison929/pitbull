@@ -67,6 +67,53 @@ for (const width of [390, 320]) {
   });
 }
 
+test("Lock Period cannot post before the confirm handler hydrates", async ({
+  page,
+}) => {
+  await signIn(page, "pm");
+  let releaseJs = () => {};
+  const chunksHeld = new Promise<void>((resolve) => {
+    releaseJs = resolve;
+  });
+  const posts: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() !== "POST") return;
+    if (new URL(req.url()).pathname === "/app/jobs/25-031") posts.push(req.url());
+  });
+  await page.route("**/_next/static/chunks/**", async (route) => {
+    if (route.request().resourceType() === "script") await chunksHeld;
+    await route.continue();
+  });
+  try {
+    await page.goto("/app/jobs/25-031", { waitUntil: "commit" });
+    const trigger = page.getByTestId("lock-claim");
+    // Revealed by the inline $RV script, still before the client bundle.
+    await expect(trigger).toBeVisible();
+    await expect(trigger).toBeDisabled();
+    await expect(trigger).toContainText("Period 2");
+    const postedWhileHeld = page
+      .waitForRequest(
+        (req) =>
+          req.method() === "POST" &&
+          new URL(req.url()).pathname === "/app/jobs/25-031",
+        { timeout: 1000 },
+      )
+      .then(() => true, () => false);
+    await trigger.click({ force: true, noWaitAfter: true });
+    expect(await postedWhileHeld).toBe(false);
+    await expect(page.getByRole("alertdialog")).toHaveCount(0);
+
+    releaseJs();
+    await expect(trigger).toBeEnabled();
+    await trigger.click();
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await expect(trigger).toContainText("Period 2");
+    expect(posts).toEqual([]);
+  } finally {
+    releaseJs();
+  }
+});
+
 test("Cancel leaves Period 2 unlocked", async ({ page }) => {
   await signIn(page, "pm");
   await page.goto("/app/jobs/25-031");

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { renderToString } from "react-dom/server";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +28,12 @@ function VoidHarness({ action }: { action: (formData: FormData) => void }) {
 }
 
 describe("ConfirmDialog", () => {
+  it("ships the trigger disabled until the confirm handler hydrates", () => {
+    const html = renderToString(<VoidHarness action={() => {}} />);
+    const open = html.match(/<button\b[^>]*data-testid="co-void"[^>]*>/);
+    expect(open?.[0]).toContain("disabled");
+  });
+
   it("opens on the trigger, and cancel and Esc do not run the action", async () => {
     const user = userEvent.setup();
     const action = vi.fn();
