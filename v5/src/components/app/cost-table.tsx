@@ -4,8 +4,21 @@ import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { ValueSet, WbsMoney } from "@/lib/budget";
+import {
+  COST_CATEGORY_LABEL,
+  categoryCents,
+  filterWbsByCategory,
+  type CostCategory,
+} from "@/lib/cost-category";
 import type { CostLine } from "@/lib/ev";
-import { mh, pct, pendingInstalledQtyMilli, qty, rollup } from "@/lib/ev";
+import {
+  mh,
+  pct,
+  pendingInstalledQtyMilli,
+  qty,
+  rollup,
+  usdShort,
+} from "@/lib/ev";
 import { cn } from "@/lib/utils";
 import { Money, Progress, StatusIndex } from "./format";
 import { DerivationText, TreeToggleIcon } from "./ui-glyphs";
@@ -131,6 +144,41 @@ function InstalledCell({ l }: { l: CostLine }) {
   );
 }
 
+function BudgetFigure({
+  n,
+  valueSet,
+  category,
+  estimateDraft,
+  exact,
+}: {
+  n: WbsNode;
+  valueSet: ValueSet;
+  category: CostCategory | null;
+  estimateDraft: boolean;
+  exact?: boolean;
+}) {
+  if (category) {
+    return (
+      <div className="text-right" data-testid="category-amount">
+        <Money cents={categoryCents(n.money.ce, category)} exact />
+      </div>
+    );
+  }
+  if (estimateDraft && valueSet !== "ce") {
+    return (
+      <div className="text-right">
+        <MetricDash />
+      </div>
+    );
+  }
+  return <BudgetCell money={n.money} set={valueSet} exact={exact} />;
+}
+
+function categoryRowProps(n: WbsNode, category: CostCategory | null) {
+  if (!category) return {};
+  return { "data-category-cents": categoryCents(n.money.ce, category) };
+}
+
 function MetricDash() {
   return (
     <span
@@ -152,6 +200,7 @@ export function CostTable({
   defaultValueSet,
   estimateDraft = false,
   jobNumber,
+  category = null,
 }: {
   /** Full WBS ordered by path (summaries + leaves). Leaf EV lives on node.line. */
   nodes: WbsNode[];
@@ -161,22 +210,34 @@ export function CostTable({
   estimateDraft?: boolean;
   /** When set, leaf cost codes link to the cost-item drill-down. */
   jobNumber?: string;
+  /** Current-estimate category from `?category=`. Null shows the whole tree. */
+  category?: CostCategory | null;
 }) {
-  // Roll up from nodes only — avoid a second 10k-line props list on the RSC payload.
+  const scoped = useMemo(
+    () => filterWbsByCategory(nodes, category),
+    [nodes, category],
+  );
+  // Roll up from the rows in view — avoid a second 10k-line props list on the RSC payload.
   const lines = useMemo(
-    () => nodes.flatMap((n) => (n.line ? [n.line] : [])),
-    [nodes],
+    () => scoped.flatMap((n) => (n.line ? [n.line] : [])),
+    [scoped],
   );
   const t = rollup(lines);
   const [valueSet, setValueSet] = useState(defaultValueSet);
   const [q, setQ] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const categoryTotal = category
+    ? categoryCents(jobMoney.ce, category)
+    : 0;
+  const clearHref = jobNumber
+    ? `/app/jobs/${jobNumber}#cost-codes`
+    : "#cost-codes";
 
   const visible = useMemo(() => {
     const query = q.trim().toLowerCase();
     const out: WbsNode[] = [];
     const skip = new Set<string>();
-    for (const n of nodes) {
+    for (const n of scoped) {
       if ([...skip].some((p) => n.path.startsWith(p))) continue;
       if (collapsed.has(n.id) && !n.isLeaf) skip.add(n.path);
       if (
@@ -187,7 +248,7 @@ export function CostTable({
         continue;
       if (query && !n.isLeaf) {
         // Keep a summary only if some descendant leaf matches.
-        const has = nodes.some(
+        const has = scoped.some(
           (c) =>
             c.isLeaf &&
             c.path.startsWith(n.path) &&
@@ -198,7 +259,7 @@ export function CostTable({
       out.push(n);
     }
     return out;
-  }, [nodes, q, collapsed]);
+  }, [scoped, q, collapsed]);
 
   function toggle(id: string) {
     setCollapsed((prev) => {
@@ -211,6 +272,31 @@ export function CostTable({
 
   return (
     <div data-testid="cost-table">
+      {category ? (
+        <div
+          className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-md border bg-muted px-3 py-2 text-sm"
+          data-testid="cost-category-filter"
+          data-category={category}
+        >
+          <p className="min-w-0">
+            <span className="font-medium">{COST_CATEGORY_LABEL[category]}</span>
+            {" · "}
+            <span data-testid="cost-category-total">
+              <Money cents={categoryTotal} exact />
+            </span>
+            {" current estimate. The category line shows "}
+            {usdShort(categoryTotal)}. Earned, actual, and CPI are the whole
+            cost code, not this category.
+          </p>
+          <Link
+            href={clearHref}
+            className="shrink-0 font-medium underline underline-offset-2 hover:no-underline"
+            data-testid="cost-category-clear"
+          >
+            Clear filter
+          </Link>
+        </div>
+      ) : null}
       <div className="mb-3 flex flex-wrap items-center gap-2 px-1">
         <input
           type="search"
@@ -224,6 +310,7 @@ export function CostTable({
         <span className="text-xs text-muted-foreground tabular-nums">
           {visible.length} shown
         </span>
+        {category ? null : (
         <div
           role="radiogroup"
           aria-label="Budget column shows"
@@ -249,45 +336,69 @@ export function CostTable({
             </button>
           ))}
         </div>
+        )}
       </div>
       {/*
         Desktop grid min-width is ~47rem. Below lg the assistant rail is gone
         and at 768–820px that grid was expanding document scrollWidth (~25–80px).
         Scroll the tree inside the card; job total stays full width below. (#671)
       */}
+      {category && visible.length === 0 ? (
+        <p
+          className="px-1 py-4 text-sm text-muted-foreground"
+          data-testid="cost-category-empty"
+        >
+          No cost codes have {COST_CATEGORY_LABEL[category].toLowerCase()} on
+          the current estimate.
+        </p>
+      ) : null}
       <div className="hidden min-w-0 md:block">
         <div className="overflow-x-auto">
-          <VirtualTreeDesktop
-            rows={visible}
-            onToggle={toggle}
-            collapsed={collapsed}
-            valueSet={valueSet}
-            estimateDraft={estimateDraft}
-            jobNumber={jobNumber}
-          />
+          {visible.length > 0 || !category ? (
+            <VirtualTreeDesktop
+              rows={visible}
+              onToggle={toggle}
+              collapsed={collapsed}
+              valueSet={valueSet}
+              estimateDraft={estimateDraft}
+              jobNumber={jobNumber}
+              category={category}
+            />
+          ) : null}
         </div>
         <div
           className="mt-1 flex min-w-0 flex-wrap items-center justify-between gap-3 border-t-2 py-3 text-sm font-medium"
           data-testid="cost-job-total"
         >
           <span>
-            Job total (leaves)
-            {estimateDraft ? null : ` · ${pct(t.percent)}`}
+            {category
+              ? `${COST_CATEGORY_LABEL[category]} on these cost codes`
+              : "Job total (leaves)"}
+            {category || estimateDraft ? null : ` · ${pct(t.percent)}`}
           </span>
           <span className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 tabular-nums">
-            {(Object.keys(VALUE_SETS) as ValueSet[]).map((set) => (
-              <span key={set} data-testid={`cost-total-${set}`}>
+            {category ? (
+              <span data-testid="cost-category-total-footer">
                 <span className="mr-1 text-xs font-normal text-muted-foreground">
-                  {VALUE_SETS[set].label}
+                  {COST_CATEGORY_LABEL[category]}
                 </span>
-                {/* Draft: CE is real; OB/CB stay — until Approve (never $0). */}
-                {estimateDraft && set !== "ce" ? (
-                  <MetricDash />
-                ) : (
-                  <Money cents={centsOf(jobMoney, set)} />
-                )}
+                <Money cents={categoryTotal} exact />
               </span>
-            ))}
+            ) : (
+              (Object.keys(VALUE_SETS) as ValueSet[]).map((set) => (
+                <span key={set} data-testid={`cost-total-${set}`}>
+                  <span className="mr-1 text-xs font-normal text-muted-foreground">
+                    {VALUE_SETS[set].label}
+                  </span>
+                  {/* Draft: CE is real; OB/CB stay — until Approve (never $0). */}
+                  {estimateDraft && set !== "ce" ? (
+                    <MetricDash />
+                  ) : (
+                    <Money cents={centsOf(jobMoney, set)} />
+                  )}
+                </span>
+              ))
+            )}
             <span>
               <span className="mr-1 text-xs font-normal text-muted-foreground">
                 Earned
@@ -321,27 +432,42 @@ export function CostTable({
         </div>
       </div>
       <div className="md:hidden" data-testid="cost-list">
-        <VirtualTreeMobile
-          rows={visible}
-          onToggle={toggle}
-          collapsed={collapsed}
-          valueSet={valueSet}
-          estimateDraft={estimateDraft}
-          jobNumber={jobNumber}
-        />
+        {visible.length > 0 || !category ? (
+          <VirtualTreeMobile
+            rows={visible}
+            onToggle={toggle}
+            collapsed={collapsed}
+            valueSet={valueSet}
+            estimateDraft={estimateDraft}
+            jobNumber={jobNumber}
+            category={category}
+          />
+        ) : null}
         <div className="flex items-center justify-between border-t py-3 text-sm font-medium">
-          <span>
-            Job total
-            {estimateDraft ? null : ` · ${pct(t.percent)}`}
-          </span>
-          <span>
-            CPI{" "}
-            {estimateDraft ? (
-              <MetricDash />
-            ) : (
-              <StatusIndex index={t.cpi} varianceCents={t.costVarianceCents} />
-            )}
-          </span>
+          {category ? (
+            <>
+              <span>{COST_CATEGORY_LABEL[category]}</span>
+              <Money cents={categoryTotal} exact />
+            </>
+          ) : (
+            <>
+              <span>
+                Job total
+                {estimateDraft ? null : ` · ${pct(t.percent)}`}
+              </span>
+              <span>
+                CPI{" "}
+                {estimateDraft ? (
+                  <MetricDash />
+                ) : (
+                  <StatusIndex
+                    index={t.cpi}
+                    varianceCents={t.costVarianceCents}
+                  />
+                )}
+              </span>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -377,6 +503,7 @@ function VirtualTreeDesktop({
   valueSet,
   estimateDraft,
   jobNumber,
+  category,
 }: {
   rows: WbsNode[];
   onToggle: (id: string) => void;
@@ -384,6 +511,7 @@ function VirtualTreeDesktop({
   valueSet: ValueSet;
   estimateDraft: boolean;
   jobNumber?: string;
+  category: CostCategory | null;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
@@ -400,8 +528,15 @@ function VirtualTreeDesktop({
         <div>Cost code</div>
         <div className="whitespace-nowrap text-right">Installed</div>
         <div className="whitespace-nowrap text-right">% complete</div>
-        <div className="text-right" title={VALUE_SETS[valueSet].title}>
-          {VALUE_SETS[valueSet].label}
+        <div
+          className="text-right"
+          title={
+            category
+              ? `Current estimate ${COST_CATEGORY_LABEL[category].toLowerCase()} on this cost code`
+              : VALUE_SETS[valueSet].title
+          }
+        >
+          {category ? COST_CATEGORY_LABEL[category] : VALUE_SETS[valueSet].label}
         </div>
         <div className="text-right">Earned</div>
         <div className="text-right">Actual</div>
@@ -436,6 +571,7 @@ function VirtualTreeDesktop({
                 }}
                 data-testid="cost-tree-row"
                 {...rowData(n)}
+                {...categoryRowProps(n, category)}
               >
                 <div
                   className="min-w-0"
@@ -501,13 +637,13 @@ function VirtualTreeDesktop({
                         </>
                       )}
                     </div>
-                    {estimateDraft && valueSet !== "ce" ? (
-                      <div className="text-right">
-                        <MetricDash />
-                      </div>
-                    ) : (
-                      <BudgetCell money={n.money} set={valueSet} exact />
-                    )}
+                    <BudgetFigure
+                      n={n}
+                      valueSet={valueSet}
+                      category={category}
+                      estimateDraft={estimateDraft}
+                      exact
+                    />
                     <div className="text-right">
                       {estimateDraft ? (
                         <MetricDash />
@@ -536,13 +672,13 @@ function VirtualTreeDesktop({
                 ) : (
                   <>
                     <div className="col-span-2" />
-                    {estimateDraft && valueSet !== "ce" ? (
-                      <div className="text-right">
-                        <MetricDash />
-                      </div>
-                    ) : (
-                      <BudgetCell money={n.money} set={valueSet} />
-                    )}
+                    <BudgetFigure
+                      n={n}
+                      valueSet={valueSet}
+                      category={category}
+                      estimateDraft={estimateDraft}
+                      exact={Boolean(category)}
+                    />
                     <div className="col-span-3" />
                   </>
                 )}
@@ -562,6 +698,7 @@ function VirtualTreeMobile({
   valueSet,
   estimateDraft,
   jobNumber,
+  category,
 }: {
   rows: WbsNode[];
   onToggle: (id: string) => void;
@@ -569,6 +706,7 @@ function VirtualTreeMobile({
   valueSet: ValueSet;
   estimateDraft: boolean;
   jobNumber?: string;
+  category: CostCategory | null;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
@@ -608,6 +746,7 @@ function VirtualTreeMobile({
               }}
               data-testid="cost-tree-row"
               {...rowData(n)}
+              {...categoryRowProps(n, category)}
             >
               <div className="flex items-baseline justify-between gap-2 pr-2">
                 <div className="min-w-0">
@@ -655,13 +794,17 @@ function VirtualTreeMobile({
                   </div>
                   <div className="text-right">
                     <div className="text-muted-foreground">
-                      {VALUE_SETS[valueSet].label}
+                      {category
+                        ? COST_CATEGORY_LABEL[category]
+                        : VALUE_SETS[valueSet].label}
                     </div>
-                    {estimateDraft && valueSet !== "ce" ? (
-                      <MetricDash />
-                    ) : (
-                      <BudgetCell money={n.money} set={valueSet} exact />
-                    )}
+                    <BudgetFigure
+                      n={n}
+                      valueSet={valueSet}
+                      category={category}
+                      estimateDraft={estimateDraft}
+                      exact
+                    />
                   </div>
                   {!estimateDraft &&
                   ((l.approvalPendingQtyMilli ?? 0) > 0 ||
@@ -689,13 +832,17 @@ function VirtualTreeMobile({
               ) : (
                 <div className="mt-1 flex items-baseline justify-between gap-2 pr-2 text-xs">
                   <span className="text-muted-foreground">
-                    {VALUE_SETS[valueSet].label}
+                    {category
+                      ? COST_CATEGORY_LABEL[category]
+                      : VALUE_SETS[valueSet].label}
                   </span>
-                  {estimateDraft && valueSet !== "ce" ? (
-                    <MetricDash />
-                  ) : (
-                    <BudgetCell money={n.money} set={valueSet} />
-                  )}
+                  <BudgetFigure
+                    n={n}
+                    valueSet={valueSet}
+                    category={category}
+                    estimateDraft={estimateDraft}
+                    exact={Boolean(category)}
+                  />
                 </div>
               )}
             </div>
