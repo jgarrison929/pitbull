@@ -11,6 +11,7 @@ import {
   ciGateForRequest,
   peekCiGate,
   rememberCiGate,
+  type CiGatePeek,
   type CiGateResult,
 } from "@/lib/ci-gate";
 import {
@@ -106,14 +107,27 @@ export type DeployStatus = BuildInfo & {
 };
 
 /**
- * ci-gate for a page render. Memory and the app_settings row answer
- * immediately. GitHub runs only when neither has a result for this commit,
- * and a later request does not wait on it again.
+ * True when this read's GitHub refresh is newer than what we already had.
+ * `CI_GATE_RESULT` does not touch the cache, so an override is not stored.
+ * A failed refresh stays stale and must not reset `updated_at`.
+ */
+function observedNewer(before: CiGatePeek, after: CiGatePeek): boolean {
+  if (!after.fresh || after.fresh.stale || after.fresh.result === "unknown") {
+    return false;
+  }
+  if (before.ageMs == null) return after.ageMs != null;
+  return after.ageMs != null && after.ageMs < before.ageMs;
+}
+
+/**
+ * ci-gate for a page render, keyed to this deploy's commit SHA.
+ * Memory and the app_settings row for that SHA answer while they are inside
+ * the TTL. Past the TTL, GitHub is refreshed before the response.
  *
- * An observation past the ci-gate TTL, or one whose age is
- * unknown, is returned with stale=true and that age. A failed refresh keeps
- * the last result and stays stale. A floating refresh does not write the DB:
- * that query keeps the pool open and stalls the next reset.
+ * A successful refresh is fresh and is written back so the next process does
+ * not keep the previous `updatedAt`. A failed refresh keeps the last result,
+ * stays stale, and does not rewrite the row — that would reset the age.
+ * The write happens on this request, not on a floating task.
  */
 async function loadCiGate(
   commit: string,
@@ -121,24 +135,16 @@ async function loadCiGate(
   fetchFn: typeof fetch,
   database: Db | null,
 ) {
-  const peeked = peekCiGate(commit);
-  let seeded = false;
-  if (!peeked.fresh && !peeked.lastGood && database) {
+  const cached = peekCiGate(commit);
+  if (!cached.fresh && !cached.lastGood && database) {
     const stored = await readStoredCiGate(database, commit);
     if (stored) {
       rememberCiGate(commit, stored.result, stored.observedAtMs);
-      seeded = true;
     }
   }
+  const before = peekCiGate(commit);
   const gate = await ciGateForRequest(commit, env, fetchFn);
-  if (
-    database &&
-    !peeked.fresh &&
-    !peeked.lastGood &&
-    !seeded &&
-    !gate.stale &&
-    gate.result !== "unknown"
-  ) {
+  if (database && observedNewer(before, peekCiGate(commit))) {
     await writeStoredCiGate(database, commit, gate.result);
   }
   return gate;

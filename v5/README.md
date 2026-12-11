@@ -69,5 +69,5 @@ No Dockerfile — Railpack reads service variables during build. Changing any `N
 
 - `/status`: version, commit, ci-gate result, last verify timestamp · commit, build time, DB health.
 - `/health`: the same data as JSON. Returns 503 when a configured DB is unreachable.
-- ci-gate is resolved from GitHub once per commit (5 min server cache, single-flight refresh). On GitHub errors, last good is kept (stale + age) with a short retry TTL — `unknown` is never locked for the full 5 min. Optional `GITHUB_TOKEN` / `GH_TOKEN` avoids anonymous rate limits.
+- ci-gate is the GitHub Actions check for this deploy's commit SHA (5 min server cache, single-flight refresh). A request past the TTL refreshes before it answers, so a passed check is fresh. On GitHub errors, last good is kept (stale + age) with a short retry TTL — `unknown` is never locked for the full 5 min. Optional `GITHUB_TOKEN` / `GH_TOKEN` avoids anonymous rate limits.
 - After a successful verify-v5 run, set `VERIFY_TOKEN` on the deploy and in the runner env so `POST /api/verify/stamp` records last-verify (otherwise `/status` shows `not recorded`). Stamp requires a full 40-character commit SHA matching the deploy, and an `at` within the allowed window (not future beyond clock skew, not older than 24h).

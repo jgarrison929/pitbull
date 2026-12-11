@@ -5,9 +5,9 @@ export type CiGateResult = "pass" | "fail" | "pending" | "unknown";
 export type CiGateObservation = {
   result: CiGateResult;
   /**
-   * True when the value is last-good after a GitHub error, or the last
-   * observation is past the TTL (or its age is unknown). A page may return
-   * that value without waiting on GitHub; it must not look freshly checked.
+   * True when this value is last-good because the refresh failed, or the
+   * last observation's age is unknown. A successful refresh is not stale,
+   * even when the previous observation was past the TTL.
    */
   stale: boolean;
   /** ms since last successful GitHub observation; null if never observed. */
@@ -155,10 +155,9 @@ export function rememberCiGate(
 
 /**
  * Page path for /status and /health. A fresh cache entry is returned as-is.
- * After the TTL, a known result is returned immediately and GitHub refreshes
- * in the background — the crawl must not wait on api.github.com again.
- * That immediate value is stale, with the real age, until a refresh lands.
- * A cold cache still awaits GitHub once.
+ * Past the TTL (or a cold cache), GitHub is refreshed before the response:
+ * a successful check is served fresh. A failed refresh keeps last-good,
+ * marked stale, with the real age. Concurrent callers share one lookup.
  */
 export async function ciGateForRequest(
   commit: string,
@@ -177,15 +176,9 @@ export async function ciGateForRequest(
   }
   const peeked = peekCiGate(commit, now);
   if (peeked.fresh) return peeked.fresh;
-  if (peeked.lastGood) {
-    // Past the TTL (or age unknown): answer now, but do not call it fresh.
-    void fetchCiGate(commit, env, fetchFn, now).catch(() => {});
-    return {
-      result: peeked.lastGood,
-      stale: true,
-      ageMs: peeked.ageMs,
-    };
-  }
+  // Stale or never observed: wait for this refresh. Returning the old
+  // observation first made /health flap (stale, then fresh) on a commit
+  // whose ci-gate had already passed.
   return fetchCiGate(commit, env, fetchFn, now);
 }
 

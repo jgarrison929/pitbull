@@ -128,43 +128,89 @@ describe("ci-gate server cache", () => {
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
-  it("returns the known result after the TTL without waiting on GitHub", async () => {
+  it("after the TTL, a successful refresh is served fresh", async () => {
     let now = 1_000_000;
     const clock = () => now;
-    const fetchFn = passFetch();
-    await fetchCiGate("page", {}, fetchFn, clock);
+    await fetchCiGate("page", {}, passFetch(), clock);
     now += CI_GATE_CACHE_TTL_MS + 1;
-    let release!: () => void;
+    let release!: (r: Response) => void;
     const hung = vi.fn(
       () =>
         new Promise<Response>((resolve) => {
-          release = () =>
-            resolve(
-              Response.json({
-                check_runs: [
-                  {
-                    name: "ci-gate",
-                    status: "completed",
-                    conclusion: "success",
-                  },
-                ],
-              }),
-            );
+          release = resolve;
         }),
     );
-    const started = Date.now();
-    const gate = await ciGateForRequest("page", {}, hung, clock);
-    expect(Date.now() - started).toBeLessThan(200);
-    // Overdue: the last pass is served immediately, and it is stale.
-    expect(gate.result).toBe("pass");
-    expect(gate.stale).toBe(true);
-    expect(gate.ageMs).toBe(CI_GATE_CACHE_TTL_MS + 1);
-    expect(formatCiGateLabel(gate)).toBe(
-      `pass (stale ${Math.round((CI_GATE_CACHE_TTL_MS + 1) / 1000)}s)`,
-    );
-    expect(hung).toHaveBeenCalledOnce();
-    release();
+    let settled = false;
+    const pending = ciGateForRequest("page", {}, hung, clock).then((gate) => {
+      settled = true;
+      return gate;
+    });
     await vi.waitFor(() => expect(hung).toHaveBeenCalledOnce());
+    // The old observation is past the TTL. Do not answer until this refresh lands.
+    expect(settled).toBe(false);
+    release(
+      Response.json({
+        check_runs: [
+          { name: "ci-gate", status: "completed", conclusion: "success" },
+        ],
+      }),
+    );
+    const gate = await pending;
+    expect(gate).toMatchObject({ result: "pass", stale: false, ageMs: 0 });
+    expect(formatCiGateLabel(gate)).toBe("pass");
+  });
+
+  it("after the TTL, a failed refresh stays stale with the real age", async () => {
+    let now = 1_000_000;
+    const clock = () => now;
+    await fetchCiGate("aged", {}, passFetch(), clock);
+    const age = CI_GATE_CACHE_TTL_MS + 2_500;
+    now += age;
+    const down = vi.fn(async () => new Response("unavailable", { status: 503 }));
+    const gate = await ciGateForRequest("aged", {}, down, clock);
+    expect(gate).toMatchObject({ result: "pass", stale: true, ageMs: age });
+    expect(formatCiGateLabel(gate)).toBe(
+      `pass (stale ${Math.round(age / 1000)}s)`,
+    );
+
+    // Inside the error TTL the failed refresh is not treated as a new observation.
+    now += 1_000;
+    const again = await ciGateForRequest("aged", {}, down, clock);
+    expect(again).toMatchObject({ result: "pass", stale: true, ageMs: age + 1_000 });
+    expect(down).toHaveBeenCalledOnce();
+  });
+
+  it("concurrent reads past the TTL share one refresh and all come back fresh", async () => {
+    let now = 1_000_000;
+    const clock = () => now;
+    await fetchCiGate("share", {}, passFetch(), clock);
+    now += CI_GATE_CACHE_TTL_MS + 1;
+    let resolveFetch!: (r: Response) => void;
+    const fetchFn = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    const pending = Array.from({ length: 20 }, () =>
+      ciGateForRequest("share", {}, fetchFn, clock),
+    );
+    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    resolveFetch(
+      Response.json({
+        check_runs: [
+          { name: "ci-gate", status: "completed", conclusion: "success" },
+        ],
+      }),
+    );
+    const results = await Promise.all(pending);
+    expect(
+      results.every(
+        (r) => r.result === "pass" && r.stale === false && r.ageMs === 0,
+      ),
+    ).toBe(true);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(formatCiGateLabel(results[0]!)).toBe("pass");
   });
 
   it("outage after a pass reports stale=true and pass (stale Ns)", async () => {
