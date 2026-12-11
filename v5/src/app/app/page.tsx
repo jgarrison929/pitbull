@@ -4,22 +4,39 @@ import { Kpi, KpiStrip, PageHeader, Section } from "@/components/app/page";
 import { Money, StatusIndex } from "@/components/app/format";
 import { PortfolioTable } from "@/components/app/portfolio-table";
 import { usdShort } from "@/lib/ev";
+import {
+  parsePortfolioSort,
+  portfolioQueryFromRecord,
+  sortPortfolioJobs,
+} from "@/lib/portfolio-sort";
 import { getPortfolio } from "@/server/data";
 import { requireUser } from "@/server/session";
 
-export default function PortfolioPage() {
+export default function PortfolioPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   return (
     <Suspense fallback={<PortfolioSkeleton />}>
-      <Portfolio />
+      <Portfolio searchParams={searchParams} />
     </Suspense>
   );
 }
 
-async function Portfolio() {
+async function Portfolio({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const query = portfolioQueryFromRecord(await searchParams);
+  const sort = parsePortfolioSort(query);
   const user = await requireUser();
-  const { jobs, activeJobCount, totals, contractCents } = await getPortfolio(
-    user.companyId,
-  );
+  const portfolioData = await getPortfolio(user.companyId);
+  const { activeJobCount, totals, contractCents } = portfolioData;
+  const jobs = sort
+    ? sortPortfolioJobs(portfolioData.jobs, sort)
+    : portfolioData.jobs;
   const portfolio = (
     <>
       <PageHeader
@@ -66,7 +83,7 @@ async function Portfolio() {
         title="Jobs"
         meta="EAC is the sum of each job's per-item forecasts · EV/AC/PV at last lock"
       >
-        <PortfolioTable jobs={jobs} />
+        <PortfolioTable jobs={jobs} sort={sort} query={query} />
       </Section>
     </>
   );
