@@ -1,8 +1,27 @@
 "use client";
 
-import { useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { useFormStatus } from "react-dom";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+
+/**
+ * False in the server HTML, true after hydration. The streamed submit button
+ * is painted by the reveal script before this bundle runs. Until then it has
+ * to stay disabled, or the click is a document POST that skips the dialog.
+ */
+function useConfirmHandlerReady() {
+  return useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false,
+  );
+}
 
 /**
  * A form that opens ConfirmDialog instead of posting on the first submit.
@@ -134,11 +153,12 @@ function ConfirmTrigger({
   dataText?: "label";
 }) {
   const { pending } = useFormStatus();
+  const ready = useConfirmHandlerReady();
   return (
     <button
       ref={triggerRef}
       type="submit"
-      disabled={pending}
+      disabled={pending || !ready}
       className={className}
       data-testid={testId}
       data-text={dataText}
