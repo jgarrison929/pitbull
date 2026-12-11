@@ -54,6 +54,15 @@ const appBody = () => {
   return `${JOB_LINK}${ACTIONS}`;
 };
 const job = (body) => shell(`<h1>Job</h1><div data-testid="cost-tree-row">03-210 Footing concrete</div>${body}`);
+const filterBanner = (category, words) =>
+  `<div data-testid="cost-category-filter" data-category="${category}"><p>${words}</p><a data-testid="cost-category-clear" href="/app/jobs/26-010">Clear filter</a></div>`;
+function categoryPage(category) {
+  if (category === "labor") return job(filterBanner("labor", "Labor · $1.00 current estimate. Earned, actual, and CPI are the whole cost code, not this category."));
+  if (category === "material") return job(filterBanner("material", "Material · $1.00 current estimate. Earned and actual are the whole cost code, not this category."));
+  if (category === "equipment") return shell(`<p data-testid="cost-category-empty">No cost codes have equipment on the current estimate.</p>`);
+  if (category === "sub") return shell(`<p>Filtered but the tree is gone.</p>`);
+  return job("<p>Junk category shows the whole tree.</p>");
+}
 const co = (status, n = "CO-001") => `<article data-testid="co-card" data-co-number="${Number(n.slice(3))}" data-status="${status}"><h3>${n} · Wall</h3><p>No lines yet. Price it per cost item.</p></article>`;
 const PAGES = {
   "/login": () => shell(["executive", "pm", "superintendent", "foreman"].map((r) => `<button data-testid="role-${r}" onclick="location.href='/app'">${r}</button>`).join("")),
@@ -228,6 +237,11 @@ const server = http.createServer((req, res) => {
     return res.end();
   }
   const p = url.pathname;
+  if (p === "/app/jobs/26-010" && url.searchParams.has("category")) {
+    const out = categoryPage(url.searchParams.get("category"));
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end(out);
+  }
   const dm = p.match(/^\/app\/jobs\/(77-00\d)\/cost-items\/([^/]+)$/);
   const route = PAGES[p] ?? (dm && DRILL_PAGES[dm[2]] ? () => DRILL_PAGES[dm[2]](dm[1]) : undefined);
   if (!route) {
@@ -308,6 +322,7 @@ let scheduleDenyRows;
 let scheduleExcludedRows;
 let schedulePhoneRows;
 let schedulePhoneOffRows;
+let categoryRows;
 // Failure evidence through the real crawl (as verify.mjs runs it): failing loads, a failing drill-down and
 // a short discovery are captured; passing loads are not.
 const evRoot = mkdtempSync(path.join(os.tmpdir(), "crawl-evidence-"));
@@ -394,6 +409,15 @@ try {
     roles: ["pm"],
     widths: [320],
   });
+  const categoryRoot = mkdtempSync(path.join(os.tmpdir(), "crawl-category-"));
+  categoryRows = await crawl(browser, base, {
+    pages: ["labor", "material", "equipment", "sub", "zzz"].map((c) => `/app/jobs/26-010?category=${c}`),
+    roles: ["foreman", "pm"],
+    widths: [390, 1280],
+    phoneChecks: true,
+    evidence: { dir: categoryRoot },
+  });
+  categoryRows.evidenceDir = categoryRoot;
 } finally {
   await browser.close();
   server.close();
@@ -410,6 +434,46 @@ for (const width of [390, 1280]) {
     assert.ok(f.some((x) => re.test(x)), `${p}@${width} must fail with ${re}; got ${JSON.stringify(f)}`);
     lines.push(`FAILS as expected: ${p}@${width} → ${f.find((x) => re.test(x))}`);
   }
+}
+{
+  const at = (role, width, category) => categoryRows.find((r) => r.role === role && r.width === width && r.path === `/app/jobs/26-010?category=${category}`);
+  for (const width of [390, 1280]) {
+    const labor = at("foreman", width, "labor");
+    assert.equal(labor.path, "/app/jobs/26-010?category=labor");
+    assert.match(labor.final, /\/app\/jobs\/26-010\?category=labor$/);
+    const laborFails = evaluateCrawlRow(labor, { phoneChecks: true });
+    const cpi = laborFails.find((x) => /5\.0\.4-b check 2: foreman sees the word CPI/.test(x));
+    assert.ok(cpi, `foreman labor@${width} must fail on CPI in the filter banner; got ${JSON.stringify(laborFails)}`);
+    assert.match(cpi, /\/app\/jobs\/26-010\?category=labor/);
+    lines.push(`FAILS as expected: foreman /app/jobs/26-010?category=labor@${width} → ${cpi}`);
+    const material = at("foreman", width, "material");
+    assert.match(material.path, /\?category=material$/);
+    assert.match(material.final, /\?category=material$/);
+    assert.equal(material.evidence, undefined, "a passing filtered load is not a failure capture");
+    assert.deepEqual(evaluateCrawlRow(material, { phoneChecks: true }), [], `clean foreman material@${width} must pass; got ${JSON.stringify(evaluateCrawlRow(material, { phoneChecks: true }))}`);
+    lines.push(`passes: foreman /app/jobs/26-010?category=material@${width}`);
+    const pmLabor = at("pm", width, "labor");
+    assert.deepEqual(evaluateCrawlRow(pmLabor, { phoneChecks: true }), [], `pm may see CPI on a filtered job page; got ${JSON.stringify(evaluateCrawlRow(pmLabor, { phoneChecks: true }))}`);
+    lines.push(`passes: pm /app/jobs/26-010?category=labor@${width} (CPI allowed on a job page)`);
+    const junk = at("foreman", width, "zzz");
+    assert.match(junk.final, /\?category=zzz$/);
+    assert.deepEqual(evaluateCrawlRow(junk, { phoneChecks: true }), [], `junk category@${width} must pass; got ${JSON.stringify(evaluateCrawlRow(junk, { phoneChecks: true }))}`);
+    lines.push(`passes: foreman /app/jobs/26-010?category=zzz@${width}`);
+    const empty = at("foreman", width, "equipment");
+    assert.equal(empty.seededCounts.costRows, 0);
+    assert.ok(empty.seededCounts.categoryEmpty > 0);
+    assert.deepEqual(evaluateCrawlRow(empty, { phoneChecks: true }), [], `named category empty@${width} must pass; got ${JSON.stringify(evaluateCrawlRow(empty, { phoneChecks: true }))}`);
+    lines.push(`passes: foreman /app/jobs/26-010?category=equipment@${width} (named empty, 0 cost rows)`);
+    const blank = at("foreman", width, "sub");
+    const noRows = evaluateCrawlRow(blank, { phoneChecks: true });
+    assert.ok(noRows.some((x) => /job has no cost rows/.test(x)), `blank filter@${width} must still fail cost rows; got ${JSON.stringify(noRows)}`);
+    lines.push(`FAILS as expected: foreman /app/jobs/26-010?category=sub@${width} → ${noRows.find((x) => /job has no cost rows/.test(x))}`);
+  }
+  const captured = at("foreman", 390, "labor");
+  const rec = JSON.parse(readFileSync(path.join(categoryRows.evidenceDir, captured.evidence), "utf8"));
+  assert.match(rec.url, /\/app\/jobs\/26-010\?category=labor/);
+  assert.match(captured.path, /\?category=labor/);
+  lines.push(`passes: failure evidence URL keeps the query (${rec.url})`);
 }
 {
   const bad = {
