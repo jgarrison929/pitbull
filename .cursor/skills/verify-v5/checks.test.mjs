@@ -51,7 +51,7 @@ import { capRawText, captureFailure, RAW_TEXT_CAP, redactHeaders, redactText, re
 import { evaluateResetTimes, RESET_BUDGET_MS, RESET_IDLE_CAP_MS, RESET_IDLE_MS, RESET_SAMPLES, RESET_TIMEOUT_MS, runResetTimeStep } from "./reset-time.mjs";
 import { execFileSync } from "node:child_process";
 import { PORTFOLIO_ROWS_TIMEOUT_MS, PORTFOLIO_SETTLE_MS, PORTFOLIO_STEP, portfolioOk, runPortfolioStep, waitForRowCount } from "./portfolio.mjs";
-import { CRAWL_ROLES, CRAWL_WIDTHS, changesPath, expectedNavLoads, jobStripHits, navCrawlPages, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, schedulePath, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
+import { CRAWL_ROLES, CRAWL_WIDTHS, categoryFilterPaths, changesPath, expectedNavLoads, jobStripHits, navCrawlPages, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, schedulePath, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
 import { csvLeafCodes, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillItemList, drillLoadPlan, drillPath, expectedDrillLoads, partCFailures, partCItemFor, seedChildEnv, leakedSeedEnvKeys, SEED_CHILD_ENV_ALLOW, seedDrillItems } from "./drill.mjs";
 import {
   acceptanceItems,
@@ -162,6 +162,63 @@ mustFail("error boundary", evaluateCrawlRow({ ...good, text: "Application error:
 mustFail("horizontal overflow 1px", evaluateCrawlRow({ ...good, overflowPx: 1 }));
 mustFail("bounced to /login", evaluateCrawlRow({ ...good, final: "/login" }));
 mustFail("job page with 0 cost rows", evaluateCrawlRow({ ...good, seededCounts: { costRows: 0 } }));
+mustFail("unfiltered job with the category-empty marker still needs cost rows", evaluateCrawlRow({ ...good, seededCounts: { costRows: 0, categoryEmpty: 1 } }));
+{
+  const filtered = {
+    ...good,
+    role: "foreman",
+    width: 390,
+    path: "/app/jobs/26-010?category=labor",
+    final: "/app/jobs/26-010?category=labor",
+    text: "Labor · $1.00 current estimate. Earned and actual are the whole cost code, not this category.",
+    seededCounts: { costRows: 4, categoryEmpty: 0 },
+    indexes: { metricIds: [], stripText: "Harbor 26-010", stripMetricIds: [], stripPills: ["Harbor 26-010"] },
+    pastRight: { count: 0, items: [] },
+    scrollX: [],
+    clips: [],
+    clipCount: 0,
+  };
+  const cpiText = "Labor · $1.00 current estimate. Earned, actual, and CPI are the whole cost code, not this category.";
+  mustPass("filtered job URL stays on its query", evaluateCrawlRow(filtered));
+  mustPass("filtered job URL at exactly 1500 ms", evaluateCrawlRow({ ...filtered, idleMs: 1500 }));
+  mustPass("unfiltered landing may still carry a query it did not ask for", evaluateCrawlRow({ ...good, final: "/app/jobs/25-031?x=1" }));
+  mustFail("filtered job URL that drops the query", evaluateCrawlRow({ ...filtered, final: "/app/jobs/26-010" }));
+  mustFail("filtered job URL bounced to /login", evaluateCrawlRow({ ...filtered, final: "/login" }));
+  mustFail("filtered job URL 1501 ms", evaluateCrawlRow({ ...filtered, idleMs: 1501 }));
+  mustFail("filtered job URL with 0 cost rows", evaluateCrawlRow({ ...filtered, seededCounts: { costRows: 0, categoryEmpty: 0 } }));
+  mustPass("named category empty on a filtered job page", evaluateCrawlRow({
+    ...filtered,
+    path: "/app/jobs/24-118?category=material",
+    final: "/app/jobs/24-118?category=material",
+    text: "No cost codes have material on the current estimate.",
+    seededCounts: { costRows: 0, categoryEmpty: 1 },
+  }));
+  mustFail("junk category with 0 cost rows is not the named empty", evaluateCrawlRow({
+    ...filtered,
+    path: "/app/jobs/24-118?category=zzz",
+    final: "/app/jobs/24-118?category=zzz",
+    seededCounts: { costRows: 0, categoryEmpty: 1 },
+  }));
+  const phone = { phoneChecks: true };
+  const clean = evaluateCrawlRow(filtered, phone);
+  mustPass("foreman filtered banner without CPI", clean);
+  const bad = evaluateCrawlRow({ ...filtered, text: cpiText }, phone);
+  mustFail("foreman filtered banner contains CPI", bad);
+  assert.match(bad[0], /\/app\/jobs\/26-010\?category=labor: 5\.0\.4-b check 2: foreman sees the word CPI/);
+  mustPass("pm filtered banner may say CPI", evaluateCrawlRow({ ...filtered, role: "pm", text: cpiText }, phone));
+  mustPass("superintendent filtered 25-031 may say CPI once each", evaluateCrawlRow({
+    ...filtered,
+    role: "superintendent",
+    path: "/app/jobs/25-031?category=labor",
+    final: "/app/jobs/25-031?category=labor",
+    text: "Cost performance (CPI) 0.98 Schedule performance (SPI) 1.01",
+    indexes: { metricIds: ["job-cpi", "job-spi"], stripText: "Cedar Creek 25-031", stripMetricIds: [], stripPills: ["Cedar Creek 25-031"] },
+  }, phone));
+  const clipped = evaluateCrawlRow({ ...filtered, clips: [{ kind: "text", text: "Labor filter", ellipsis: false }], clipCount: 1 }, phone);
+  mustFail("filtered page clip at 390", clipped);
+  assert.match(clipped.join("\n"), /clipped text "Labor filter"/);
+  mustPass("the same filtered clip passes with phone checks off", evaluateCrawlRow({ ...filtered, clips: [{ kind: "text", text: "Labor filter", ellipsis: false }], clipCount: 1 }));
+}
 mustFail("portfolio with 0 job rows", evaluateCrawlRow({ ...good, path: "/app", final: "/app", seededCounts: { portfolioRows: 0 } }));
 mustFail("unexpected empty state", evaluateCrawlRow({ ...good, emptyHits: [{ text: "No changes yet.", coNumber: null, coStatus: null }] }));
 
@@ -169,6 +226,7 @@ mustFail("unexpected empty state", evaluateCrawlRow({ ...good, emptyHits: [{ tex
 const voided = { text: "No lines yet. Price it per cost item.", coNumber: "CO-001", coStatus: "voided" };
 const draft = { text: "No lines yet. Price it per cost item.", coNumber: "CO-001", coStatus: "draft" };
 mustPass("Voided CO-001 on 24-077 allowed", evaluateCrawlRow({ ...good, path: "/app/jobs/24-077", final: "/app/jobs/24-077", emptyHits: [voided] }));
+mustPass("Voided CO-001 still allowed on a filtered job page", evaluateCrawlRow({ ...good, path: "/app/jobs/24-077?category=labor", final: "/app/jobs/24-077?category=labor", emptyHits: [voided] }));
 mustPass("Draft CO-001 on 24-118 allowed", evaluateCrawlRow({ ...good, path: "/app/jobs/24-118", final: "/app/jobs/24-118", emptyHits: [draft] }));
 mustFail("Voided CO-001 empty on 24-118 (wrong job)", evaluateCrawlRow({ ...good, path: "/app/jobs/24-118", final: "/app/jobs/24-118", emptyHits: [voided] }));
 mustFail("Priced CO-001 empty on 24-077 (wrong status)", evaluateCrawlRow({ ...good, path: "/app/jobs/24-077", final: "/app/jobs/24-077", emptyHits: [{ ...voided, coStatus: "priced" }] }));
@@ -385,25 +443,34 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   const jobs = ["24-118", "25-031", "24-077", "26-010"];
   const pages = navCrawlPages(jobs);
   const changesPages = jobs.map((j) => changesPath(j));
+  const filters = jobs.flatMap((j) => categoryFilterPaths(j));
   assert.deepEqual(pages, [
     "/app",
-    "/app/jobs/24-118", "/app/jobs/24-118/changes",
-    "/app/jobs/25-031", "/app/jobs/25-031/changes",
-    "/app/jobs/24-077", "/app/jobs/24-077/changes",
-    "/app/jobs/26-010", "/app/jobs/26-010/changes",
+    ...jobs.flatMap((j) => [`/app/jobs/${j}`, ...categoryFilterPaths(j), changesPath(j)]),
     "/app/assistant", "/changelog", "/status", "/roadmap",
   ]);
   for (const p of changesPages) assert.ok(pages.includes(p), p);
+  for (const p of filters) assert.ok(pages.includes(p), p);
+  assert.deepEqual(categoryFilterPaths("26-010"), [
+    "/app/jobs/26-010?category=labor",
+    "/app/jobs/26-010?category=material",
+    "/app/jobs/26-010?category=equipment",
+    "/app/jobs/26-010?category=sub",
+    "/app/jobs/26-010?category=zzz",
+  ]);
   const plan = navCrawlPlan(jobs);
   assert.deepEqual(plan[0].widths, [320, 390, 768, 1280]);
   assert.deepEqual(plan[1], { pages: ["/roadmap"], widths: [375, 1440] });
-  // 4 roles × 13 pages × 4 widths = 208, plus /roadmap × 4 roles × 2 extra widths = 8.
-  // 13 = /app + 4 job pages + 4 /changes + assistant + changelog + status + /roadmap.
-  assert.equal(expectedNavLoads(plan), 216);
+  // 4 roles × 33 pages × 4 widths = 528, plus /roadmap × 4 roles × 2 extra widths = 8.
+  // 33 = /app + 4 job pages + 4×5 category filters + 4 /changes + assistant + changelog + status + /roadmap.
+  assert.equal(expectedNavLoads(plan), 536);
   const omitted = plan.map((pass) => ({ ...pass, pages: pass.pages.filter((p) => !p.endsWith("/changes")) }));
-  assert.equal(expectedNavLoads(omitted), 152, "a plan without /changes is the old 152-load count");
+  assert.equal(expectedNavLoads(omitted), 472, "dropping /changes removes 4 jobs × 4 widths × 4 roles");
   assert.notEqual(expectedNavLoads(omitted), expectedNavLoads(plan), "dropping /changes fails the load count");
-  results.push("nav crawl plan: 13 pages incl. /changes and /roadmap × 4 widths + /roadmap × 375/1440 → 216 loads; without /changes the count is 152");
+  const noFilters = plan.map((pass) => ({ ...pass, pages: pass.pages.filter((p) => !p.includes("?category=")) }));
+  assert.equal(expectedNavLoads(plan) - expectedNavLoads(noFilters), 320, "5 filters × 4 jobs × 4 widths × 4 roles");
+  assert.equal(expectedNavLoads(noFilters), 216, "without the category URLs the plan is the previous 216 loads");
+  results.push("nav crawl plan: 33 pages incl. category filters, /changes and /roadmap × 4 widths + /roadmap × 375/1440 → 536 loads; category filters add 320; without /changes the count is 472");
   const row = (role, width) => ({ ...good, role, width, path: "/roadmap", final: "/roadmap", seededCounts: {}, hasMain: true });
   const full = CRAWL_ROLES.flatMap((r) => [...CRAWL_WIDTHS, ...ROADMAP_EXTRA_WIDTHS].map((w) => row(r, w)));
   mustPass("/roadmap crawled for 4 roles × 6 widths", roadmapCoverageFailures(full));
@@ -420,24 +487,14 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   const jobs = ["24-118", "25-031", "24-077", "26-010"];
   const active = ["24-077", "24-118", "25-031"];
   const off = navCrawlPlan(jobs);
-  assert.deepEqual(off[0].pages, [
-    "/app",
-    "/app/jobs/24-118", "/app/jobs/24-118/changes",
-    "/app/jobs/25-031", "/app/jobs/25-031/changes",
-    "/app/jobs/24-077", "/app/jobs/24-077/changes",
-    "/app/jobs/26-010", "/app/jobs/26-010/changes",
-    "/app/assistant", "/changelog", "/status", "/roadmap",
-  ]);
+  assert.deepEqual(off[0].pages, navCrawlPages(jobs));
   assert.deepEqual(off[1], { pages: ["/roadmap"], widths: [375, 1440] });
-  assert.equal(expectedNavLoads(off), 216, "no schedule jobs leaves the 216-load plan");
+  assert.equal(expectedNavLoads(off), 536, "no schedule jobs leaves the 536-load plan");
   const plan = navCrawlPlan(jobs, active);
   const schedulePages = active.map((j) => `/app/jobs/${j}/schedule`);
   assert.deepEqual(plan[0].pages, [
     "/app",
-    "/app/jobs/24-118", "/app/jobs/24-118/changes",
-    "/app/jobs/25-031", "/app/jobs/25-031/changes",
-    "/app/jobs/24-077", "/app/jobs/24-077/changes",
-    "/app/jobs/26-010", "/app/jobs/26-010/changes",
+    ...jobs.flatMap((j) => [`/app/jobs/${j}`, ...categoryFilterPaths(j), changesPath(j)]),
     ...schedulePages,
     "/app/assistant", "/changelog", "/status", "/roadmap",
   ]);
@@ -447,12 +504,14 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   assert.deepEqual(plan[0].widths, [320, 390, 768, 1280]);
   assert.deepEqual(plan[1].widths, [375, 1440]);
   assert.deepEqual(scheduleWidths(), [320, 390, 768, 1280, 375, 1440]);
-  // 4 roles × (16 pages × 4 widths + 4 pages × 2 extra widths) = 288.
-  // 16 = /app + 4 job pages + 4 /changes + 3 active /schedule + assistant + changelog + status + /roadmap.
-  // The extra pass is /roadmap plus those same 3 /schedule pages. Without /schedule the count stays 216.
-  assert.equal(expectedNavLoads(plan), 288);
+  // 4 roles × (36 pages × 4 widths + 4 pages × 2 extra widths) = 608.
+  // 36 = /app + 4 job pages + 20 category filters + 4 /changes + 3 active /schedule + assistant + changelog + status + /roadmap.
+  // The extra pass is /roadmap plus those same 3 /schedule pages. Without /schedule the count stays 536.
+  assert.equal(expectedNavLoads(plan), 608);
   const withoutChanges = plan.map((pass) => ({ ...pass, pages: pass.pages.filter((p) => !p.endsWith("/changes")) }));
-  assert.equal(expectedNavLoads(withoutChanges), 224, "dropping /changes from the schedule plan is the 224-load count");
+  assert.equal(expectedNavLoads(withoutChanges), 544, "dropping /changes from the schedule plan removes 64 loads");
+  const withoutFilters = plan.map((pass) => ({ ...pass, pages: pass.pages.filter((p) => !p.includes("?category=")) }));
+  assert.equal(expectedNavLoads(plan) - expectedNavLoads(withoutFilters), 320, "schedule plan's category filters are the same 320 loads");
   const verifySrc = readFileSync(path.join(here, "verify.mjs"), "utf8");
   assert.match(verifySrc, /scheduleRouteAtCommit\(expectedFull/);
   assert.match(verifySrc, /scheduleGate\.present \? seedTargets\.active : \[\]/);
