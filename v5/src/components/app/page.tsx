@@ -96,13 +96,18 @@ export function Th({
   children,
   right,
   className,
+  sort,
 }: {
   children?: React.ReactNode;
   right?: boolean;
   className?: string;
+  /** Set on sortable columns so the header exposes the current direction. */
+  sort?: "ascending" | "descending" | "none";
 }) {
   return (
     <th
+      scope="col"
+      aria-sort={sort}
       className={cn(
         "whitespace-nowrap px-2.5 py-2 text-xs font-medium uppercase tracking-wide text-muted-foreground first:pl-0 last:pr-0",
         right ? "text-right" : "text-left",

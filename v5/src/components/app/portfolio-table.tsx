@@ -1,8 +1,17 @@
 import Link from "next/link";
 import { pct } from "@/lib/ev";
+import {
+  PORTFOLIO_COLUMNS,
+  nextPortfolioSort,
+  portfolioAriaSort,
+  portfolioSortHref,
+  type PortfolioSort,
+} from "@/lib/portfolio-sort";
 import type { PortfolioJob } from "@/server/data";
 import { Money, Progress, StatusIndex, StatusPill } from "./format";
 import { Td, Th } from "./page";
+import { PortfolioJobRow } from "./portfolio-job-row";
+import { PortfolioSortButton } from "./portfolio-sort-button";
 
 function DraftLabel() {
   return (
@@ -24,7 +33,15 @@ function MetricDash() {
   );
 }
 
-export function PortfolioTable({ jobs }: { jobs: PortfolioJob[] }) {
+export function PortfolioTable({
+  jobs,
+  sort,
+  query,
+}: {
+  jobs: PortfolioJob[];
+  sort: PortfolioSort | null;
+  query: URLSearchParams;
+}) {
   return (
     <div data-testid="portfolio-table">
       {/*
@@ -36,21 +53,34 @@ export function PortfolioTable({ jobs }: { jobs: PortfolioJob[] }) {
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b">
-              <Th>Job</Th>
-              <Th right>Contract</Th>
-              <Th>Complete</Th>
-              <Th right>CPI · cost var.</Th>
-              <Th right>SPI · sched. var.</Th>
-              <Th right>EAC</Th>
-              <Th>Status</Th>
+              {PORTFOLIO_COLUMNS.map((column) => (
+                <Th
+                  key={column.key}
+                  right={column.right}
+                  sort={portfolioAriaSort(sort, column.key)}
+                >
+                  <PortfolioSortButton
+                    href={portfolioSortHref(
+                      query,
+                      nextPortfolioSort(sort, column.key),
+                    )}
+                    label={column.label}
+                    column={column.key}
+                    right={column.right}
+                    state={
+                      sort?.sort === column.key ? sort.dir : "none"
+                    }
+                  />
+                </Th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {jobs.map((p) => (
-              <tr
+              <PortfolioJobRow
                 key={p.job.id}
-                className="border-b last:border-0 hover:bg-muted/40"
-                data-estimate={p.job.estimateStatus}
+                href={`/app/jobs/${p.job.number}`}
+                estimateStatus={p.job.estimateStatus}
               >
                 <Td>
                   <Link
@@ -107,7 +137,7 @@ export function PortfolioTable({ jobs }: { jobs: PortfolioJob[] }) {
                     <StatusPill value={p.status!} />
                   )}
                 </Td>
-              </tr>
+              </PortfolioJobRow>
             ))}
           </tbody>
         </table>

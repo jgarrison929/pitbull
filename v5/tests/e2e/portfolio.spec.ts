@@ -109,6 +109,172 @@ test("an unknown job returns HTTP 404, not someone else's data", async ({
   await expect(page.getByTestId("cost-table")).toHaveCount(0);
 });
 
+const SEEDED_JOBS = {
+  culvert: "I-5 Culvert & Drainage Rehab",
+  sr99: "SR-99 / Airport Way Interchange",
+  cedar: "Cedar Creek Bridge Replacement",
+  harbor: "Harbor Side Abutment — Phase 1",
+} as const;
+
+/** Job-number order from the portfolio query, before any sort param. */
+const NUMBER_ORDER = [
+  SEEDED_JOBS.culvert,
+  SEEDED_JOBS.sr99,
+  SEEDED_JOBS.cedar,
+  SEEDED_JOBS.harbor,
+];
+
+const SORT_ASC: Record<string, readonly string[]> = {
+  job: [SEEDED_JOBS.cedar, SEEDED_JOBS.harbor, SEEDED_JOBS.culvert, SEEDED_JOBS.sr99],
+  contract: [SEEDED_JOBS.harbor, SEEDED_JOBS.culvert, SEEDED_JOBS.cedar, SEEDED_JOBS.sr99],
+  complete: [SEEDED_JOBS.cedar, SEEDED_JOBS.sr99, SEEDED_JOBS.culvert, SEEDED_JOBS.harbor],
+  cpi: [SEEDED_JOBS.cedar, SEEDED_JOBS.culvert, SEEDED_JOBS.sr99, SEEDED_JOBS.harbor],
+  spi: [SEEDED_JOBS.culvert, SEEDED_JOBS.cedar, SEEDED_JOBS.sr99, SEEDED_JOBS.harbor],
+  eac: [SEEDED_JOBS.culvert, SEEDED_JOBS.cedar, SEEDED_JOBS.sr99, SEEDED_JOBS.harbor],
+  status: [SEEDED_JOBS.sr99, SEEDED_JOBS.culvert, SEEDED_JOBS.cedar, SEEDED_JOBS.harbor],
+};
+
+const SORT_DESC: Record<string, readonly string[]> = {
+  job: [SEEDED_JOBS.sr99, SEEDED_JOBS.culvert, SEEDED_JOBS.harbor, SEEDED_JOBS.cedar],
+  contract: [SEEDED_JOBS.sr99, SEEDED_JOBS.cedar, SEEDED_JOBS.culvert, SEEDED_JOBS.harbor],
+  complete: [SEEDED_JOBS.culvert, SEEDED_JOBS.sr99, SEEDED_JOBS.cedar, SEEDED_JOBS.harbor],
+  cpi: [SEEDED_JOBS.sr99, SEEDED_JOBS.culvert, SEEDED_JOBS.cedar, SEEDED_JOBS.harbor],
+  spi: [SEEDED_JOBS.sr99, SEEDED_JOBS.cedar, SEEDED_JOBS.culvert, SEEDED_JOBS.harbor],
+  eac: [SEEDED_JOBS.sr99, SEEDED_JOBS.cedar, SEEDED_JOBS.culvert, SEEDED_JOBS.harbor],
+  status: [SEEDED_JOBS.culvert, SEEDED_JOBS.cedar, SEEDED_JOBS.sr99, SEEDED_JOBS.harbor],
+};
+
+test("portfolio column headers sort the jobs and the URL keeps it", async ({
+  page,
+}) => {
+  await signIn(page, "pm");
+  const table = page.getByTestId("portfolio-table").locator("table");
+  await table.scrollIntoViewIfNeeded();
+  const names = table.getByTestId("job-link");
+  await expect(names).toHaveText([...NUMBER_ORDER]);
+
+  for (const key of Object.keys(SORT_ASC)) {
+    await page.getByTestId(`sort-${key}`).click();
+    await expect(page).toHaveURL(new RegExp(`[?&]sort=${key}&dir=asc`));
+    await expect(page.getByTestId(`sort-${key}`)).toHaveAttribute(
+      "data-sort-dir",
+      "asc",
+    );
+    await expect(table.locator(`[aria-sort="ascending"]`)).toHaveCount(1);
+    await expect(table.getByRole("columnheader", { name: headerName(key) })).toHaveAttribute(
+      "aria-sort",
+      "ascending",
+    );
+    await expect(names).toHaveText([...SORT_ASC[key]]);
+
+    await page.getByTestId(`sort-${key}`).click();
+    await expect(page).toHaveURL(new RegExp(`[?&]sort=${key}&dir=desc`));
+    await expect(page.getByTestId(`sort-${key}`)).toHaveAttribute(
+      "data-sort-dir",
+      "desc",
+    );
+    await expect(table.getByRole("columnheader", { name: headerName(key) })).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+    await expect(page.getByTestId(`sort-${key}`).locator("svg")).toBeVisible();
+    await expect(names).toHaveText([...SORT_DESC[key]]);
+  }
+
+  await page.reload();
+  await expect(page).toHaveURL(/sort=status&dir=desc/);
+  await expect(names).toHaveText([...SORT_DESC.status]);
+
+  await page.goto("/app?sort=contract&dir=desc");
+  await expect(names).toHaveText([...SORT_DESC.contract]);
+  await expect(table.getByRole("columnheader", { name: "Contract" })).toHaveAttribute(
+    "aria-sort",
+    "descending",
+  );
+
+  await page.goto("/app?sort=nope&dir=desc");
+  await expect(names).toHaveText([...NUMBER_ORDER]);
+  await expect(table.locator('[aria-sort="none"]')).toHaveCount(7);
+});
+
+function headerName(key: string): string {
+  switch (key) {
+    case "job":
+      return "Job";
+    case "contract":
+      return "Contract";
+    case "complete":
+      return "Complete";
+    case "cpi":
+      return "CPI · cost var.";
+    case "spi":
+      return "SPI · sched. var.";
+    case "eac":
+      return "EAC";
+    case "status":
+      return "Status";
+    default:
+      return key;
+  }
+}
+
+test("clicking a job row outside the name opens that job", async ({ page }) => {
+  await signIn(page, "pm");
+  const table = page.getByTestId("portfolio-table").locator("table");
+  const cedar = table
+    .getByTestId("job-row")
+    .filter({ hasText: "Cedar Creek Bridge Replacement" });
+  await cedar.getByText("25-031 · PM Marcus Lee").click();
+  await expect(page).toHaveURL(/\/app\/jobs\/25-031$/);
+
+  await page.goto("/app");
+  const culvert = table
+    .getByTestId("job-row")
+    .filter({ hasText: "I-5 Culvert & Drainage Rehab" });
+  await culvert.getByText("$9.8M").click();
+  await expect(page).toHaveURL(/\/app\/jobs\/24-077$/);
+});
+
+test("the job name stays a real link for the keyboard and ctrl-click", async ({
+  page,
+}) => {
+  await signIn(page, "pm");
+  const link = page
+    .getByTestId("portfolio-table")
+    .getByRole("link", { name: "Cedar Creek Bridge Replacement", exact: true });
+  await expect(link).toHaveAttribute("href", "/app/jobs/25-031");
+  await link.focus();
+  await expect(link).toBeFocused();
+
+  const popupPromise = page.context().waitForEvent("page");
+  await link.click({ modifiers: ["Control"] });
+  const popup = await popupPromise;
+  await expect(popup).toHaveURL(/\/app\/jobs\/25-031$/);
+  await popup.close();
+  await expect(page).toHaveURL(/\/app\/?$/);
+
+  await link.press("Enter");
+  await expect(page).toHaveURL(/\/app\/jobs\/25-031$/);
+});
+
+test("a sorted portfolio URL reorders the phone cards", async ({ browser }) => {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  await signIn(page, "pm");
+  await page.goto("/app?sort=contract&dir=asc");
+  const cards = page.getByTestId("portfolio-cards").getByRole("link");
+  await expect(cards.nth(0)).toContainText("Harbor Side Abutment");
+  await expect(cards.nth(1)).toContainText("I-5 Culvert");
+  await expect(cards.nth(2)).toContainText("Cedar Creek");
+  await expect(cards.nth(3)).toContainText("SR-99");
+  await page.reload();
+  await expect(cards.nth(0)).toContainText("Harbor Side Abutment");
+  await page.close();
+});
+
 test("a cost overrun is never green: Mobilization with CPI under 1 and lost money shows amber", async ({
   page,
 }) => {
