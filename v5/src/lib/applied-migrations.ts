@@ -74,6 +74,36 @@ export function formatMigrationsLabel(migrations: AppliedMigrations): string {
   return migrations.join(", ");
 }
 
+/** How many migrations the /status glance grid keeps. */
+export const RECENT_MIGRATIONS_LIMIT = 6;
+
+/**
+ * Short Health-card label. Count only when the list is readable.
+ * Full tags stay on {@link formatMigrationsLabel} for verify and /health.
+ */
+export function formatMigrationsCountLabel(
+  migrations: AppliedMigrations,
+): string {
+  if (migrations === null) return "not-configured";
+  if (migrations === "unavailable") return "unavailable";
+  if (migrations.length === 0) return "(none)";
+  return `${migrations.length} applied`;
+}
+
+/**
+ * Newest-first slice for the /status glance grid.
+ * Apply order from the DB is oldest first; reverse, then take `limit`.
+ * Non-list states pass through unchanged.
+ */
+export function recentAppliedMigrations(
+  migrations: AppliedMigrations,
+  limit: number = RECENT_MIGRATIONS_LIMIT,
+): AppliedMigrations {
+  if (migrations === null || migrations === "unavailable") return migrations;
+  if (limit <= 0) return [];
+  return [...migrations].reverse().slice(0, limit);
+}
+
 /**
  * Applied v5 migration tag names in apply order, or `null` when no DB.
  * Returns `"unavailable"` when the migrations table is missing or unreadable.
