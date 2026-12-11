@@ -1,7 +1,7 @@
 // Browser half of the nav crawl: signs in by role card and measures each page. Evaluation lives in
 // checks.mjs (evaluateCrawlRow) so the must-fail tests can drive the same code against a fake server.
 import path from "node:path";
-import { BODY_FONT_SELECTOR, classifyClip, EMPTY_STATE, ERROR_BOUNDARY_SELECTOR, evaluateCrawlRow, MIN_BODY_FONT_PX, MIN_INPUT_FONT_PX, MIN_SECONDARY_FONT_PX, MIN_TAP_PX, PAGE_BUDGET_MS, PHONE_MAX_PX, PHONE_OVERFLOW_WIDTHS, secondaryReachable, textHasMoney, FIGURE_GUARD, FIGURE_EXCEPTIONS, COMPANY_NAME, NAME_SELECTOR, srOnlyHidden, isRollupToggle } from "./checks.mjs";
+import { BODY_FONT_SELECTOR, classifyClip, COST_CATEGORY_FILTERS, COST_CATEGORY_JUNK, crawlPathname, EMPTY_STATE, ERROR_BOUNDARY_SELECTOR, evaluateCrawlRow, MIN_BODY_FONT_PX, MIN_INPUT_FONT_PX, MIN_SECONDARY_FONT_PX, MIN_TAP_PX, PAGE_BUDGET_MS, PHONE_MAX_PX, PHONE_OVERFLOW_WIDTHS, secondaryReachable, textHasMoney, FIGURE_GUARD, FIGURE_EXCEPTIONS, COMPANY_NAME, NAME_SELECTOR, srOnlyHidden, isRollupToggle } from "./checks.mjs";
 import { costItemPlanLinks, discoverDrillLinks, DRILL_ROLE_ACCESS, drillDiscoveryFailures, drillPath, partCItemFor } from "./drill.mjs";
 import { captureFailure, secretValues, startFailureRecorder } from "./evidence.mjs";
 
@@ -68,14 +68,24 @@ export function scheduleRouteAtCommit(sha, git) {
 }
 
 /**
- * Main nav-crawl pages: /app, every seeded job page, that job's /changes, assistant, changelog, status and /roadmap.
+ * Filtered cost-code URLs for one job page: the four categories plus one junk value.
+ * The junk value is not a category, so the page is the unfiltered job. The query stays on the URL.
+ */
+export function categoryFilterPaths(job) {
+  return [...COST_CATEGORY_FILTERS, COST_CATEGORY_JUNK].map((category) => `/app/jobs/${job}?category=${category}`);
+}
+
+/**
+ * Main nav-crawl pages: /app, every seeded job page, that job's cost-category filters, that job's /changes,
+ * assistant, changelog, status and /roadmap.
  * /changes is every seeded job, every role, every crawl width. It is not gated on a version.
+ * Each job page is also loaded at `?category=labor|material|equipment|sub` and `?category=zzz`, at the same widths.
  * `scheduleJobNumbers` (active / approved jobs) add `/app/jobs/<job>/schedule` only when the route exists.
  */
 export function navCrawlPages(seedJobNumbers, scheduleJobNumbers = []) {
   return [
     "/app",
-    ...seedJobNumbers.flatMap((j) => [`/app/jobs/${j}`, changesPath(j)]),
+    ...seedJobNumbers.flatMap((j) => [`/app/jobs/${j}`, ...categoryFilterPaths(j), changesPath(j)]),
     ...scheduleJobNumbers.map((j) => schedulePath(j)),
     "/app/assistant",
     "/changelog",
@@ -318,6 +328,7 @@ function scanPage(arg, classifyClip, secondaryReachable, textHasMoney, jobStripH
       planStatus: document.querySelectorAll('[data-testid="plan-detail-status"]').length,
       changeItems: document.querySelectorAll('[data-testid="job-changes-full"] li').length,
       activityRows: document.querySelectorAll('[data-testid="gantt-activity"]').length,
+      categoryEmpty: document.querySelectorAll('[data-testid="cost-category-empty"]').length,
     },
     scheduleLinks: [...document.querySelectorAll("a[href]")]
       .map((a) => (a.getAttribute("href") ?? "").split(/[?#]/)[0])
@@ -680,7 +691,7 @@ export async function measurePage(page, base, p, sink, { width, role, shotDir, p
     companyName: COMPANY_NAME,
     figureExceptions: FIGURE_EXCEPTIONS.map((r) => r.source),
     nameSelector: NAME_SELECTOR,
-    path: p,
+    path: crawlPathname(p),
   });
   // 5.0.4-a check 1, href clause: every next-step href on /app answers HTTP 200 (page.request in the signed-in context,
   // no redirect followed, so a bounce to /login is a 3xx and fails).

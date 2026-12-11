@@ -76,6 +76,52 @@ export function emptyHitAllowed(hit) {
 
 export const PAGE_BUDGET_MS = 1500;
 
+/** Cost-code filters the nav crawl loads on every job page. `zzz` is crawled too and is not one of these. */
+export const COST_CATEGORY_FILTERS = ["labor", "material", "equipment", "sub"];
+export const COST_CATEGORY_JUNK = "zzz";
+
+/** Pathname of a crawl URL. The query and hash stay on the row; page-type rules use this. */
+export function crawlPathname(href) {
+  const s = String(href ?? "");
+  const cut = s.search(/[?#]/);
+  return cut === -1 ? s : s.slice(0, cut);
+}
+
+/** Query string including `?`, or "". A hash is not part of it. */
+export function crawlSearch(href) {
+  const s = String(href ?? "");
+  const hash = s.indexOf("#");
+  const noHash = hash === -1 ? s : s.slice(0, hash);
+  const q = noHash.indexOf("?");
+  return q === -1 ? "" : noHash.slice(q);
+}
+
+/** A known cost category on the URL, or null when the query is absent, junk, or anything else. */
+export function crawlCategory(href) {
+  const search = crawlSearch(href);
+  if (!search) return null;
+  const value = new URLSearchParams(search.slice(1)).get("category");
+  return COST_CATEGORY_FILTERS.includes(value) ? value : null;
+}
+
+/**
+ * The load left the URL the crawl asked for.
+ * A requested query is part of that URL. Stripping `?` off the landing path and comparing it to a
+ * path that still contains the query flags a stay on `?category=labor` as a bounce. A query the
+ * request did not ask for is ignored, which is the previous rule. A `#` on a path with no query
+ * still fails, because the old split compared the stripped landing path to the raw path.
+ */
+export function crawlLandedOff(asked, landed) {
+  const askedSearch = crawlSearch(asked);
+  const landedPath = crawlPathname(landed);
+  if (askedSearch) return landedPath !== crawlPathname(asked) || crawlSearch(landed) !== askedSearch;
+  return landedPath !== String(asked ?? "");
+}
+
+function pageOf(row) {
+  return crawlPathname(row?.path);
+}
+
 /** Document scrollWidth is compared to the crawl viewport only at these phone widths. */
 export const PHONE_OVERFLOW_WIDTHS = [320, 390];
 /** Tap targets, text size, one-tap actions, and the secondary-label clipping exception apply at and under this width. */
@@ -204,7 +250,7 @@ export const NEXT_STEP_LABEL_WIDTHS = [390, 1280];
  * href answers HTTP 200, row.nextStepHrefStatus from measurePage; a next step with no href or an unchecked href FAILS).
  */
 export function evaluateNextSteps(row) {
-  if (row.path !== "/app" || !Array.isArray(row.nextSteps)) return [];
+  if (pageOf(row) !== "/app" || !Array.isArray(row.nextSteps)) return [];
   const f = [];
   const where = `${row.role}@${row.width} ${row.path}`;
   const above = row.nextSteps.filter((s) => s.visible && Number.isFinite(s.top) && s.top < s.viewportH).length;
@@ -253,7 +299,8 @@ export function evaluateCostIndexes(row) {
   const ix = row.indexes;
   if (!ix) return f;
   const where = `${row.role}@${row.width} ${row.path}`;
-  const prose = PROSE_PATHS.includes(row.path);
+  const page = pageOf(row);
+  const prose = PROSE_PATHS.includes(page);
   const text = String(row.text ?? "");
   if (row.role === "foreman") {
     if (ix.metricIds.length) f.push(`${where}: 5.0.4-b check 2: foreman sees ${ix.metricIds.length} cost index value(s) (${ix.metricIds.slice(0, 4).join(", ")})`);
@@ -264,7 +311,7 @@ export function evaluateCostIndexes(row) {
       if (CPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees the word CPI`);
       if (SPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees the word SPI`);
     }
-    if (row.path === "/app/jobs/24-077" && row.width === 390) {
+    if (page === "/app/jobs/24-077" && row.width === 390) {
       const pill = (ix.stripPills ?? []).find((p) => p.includes("24-077"));
       if (!pill) f.push(`${where}: 5.0.4-b check 2: no 24-077 pill in job-strip`);
       else {
@@ -279,16 +326,16 @@ export function evaluateCostIndexes(row) {
     if (CPI_WORD.test(strip) || SPI_WORD.test(strip)) f.push(`${where}: 5.0.4-b check 3: superintendent sees CPI/SPI in the job strip`);
     const stripIds = ix.stripMetricIds ?? [];
     if (stripIds.length) f.push(`${where}: 5.0.4-b check 3: superintendent sees ${stripIds.length} cost index value(s) inside JobStrip (${stripIds.slice(0, 4).join(", ")})`);
-    const isJob = /^\/app\/jobs\/[^/]+$/.test(row.path);
+    const isJob = /^\/app\/jobs\/[^/]+$/.test(page);
     if (prose) {
       if (ix.metricIds.length) f.push(`${where}: 5.0.4-b check 3: superintendent sees ${ix.metricIds.length} cost index value(s) on a prose page`);
-    } else if (!isJob && (row.path === "/app" || row.path.startsWith("/app/"))) {
+    } else if (!isJob && (page === "/app" || page.startsWith("/app/"))) {
       // /app, /app/assistant, cost-item pages, plan pages (and any other non-job /app page)
       if (ix.metricIds.length) f.push(`${where}: 5.0.4-b check 3: superintendent sees ${ix.metricIds.length} cost index value(s) (${ix.metricIds.slice(0, 4).join(", ")})`);
       if (CPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 3: superintendent sees the word CPI`);
       if (SPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 3: superintendent sees the word SPI`);
     }
-    if (row.path === SUPER_INDEX_JOB) {
+    if (page === SUPER_INDEX_JOB) {
       for (const id of ["job-cpi", "job-spi"]) {
         const n = ix.metricIds.filter((x) => x === id).length;
         if (n !== 1) f.push(`${where}: 5.0.4-b check 3: superintendent sees ${id} ${n} time(s) on 25-031 (want 1)`);
@@ -321,7 +368,7 @@ export function evaluateTitlesAndLabels(row) {
       if (!(l.scrollWidth <= l.clientWidth)) f.push(`${where}: 5.0.4-b check 7: job-strip-label "${clipLabel(l.text)}" scrollWidth ${l.scrollWidth} > clientWidth ${l.clientWidth}`);
     }
   }
-  if (row.path === "/app" && row.width === NEXT_STEP_WRAP_WIDTH) {
+  if (pageOf(row) === "/app" && row.width === NEXT_STEP_WRAP_WIDTH) {
     for (const s of row.nextSteps ?? []) {
       if (!s.visible) continue;
       if (s.w < MIN_TAP_PX || s.h < MIN_TAP_PX) f.push(`${where}: 5.0.4-a check 7: next-step "${clipLabel(s.label)}" ${Math.floor(s.w)}×${Math.floor(s.h)} < ${MIN_TAP_PX}×${MIN_TAP_PX}`);
@@ -376,7 +423,7 @@ const ROLLUP_SHORT = /^[−-]?\$\d+(\.\d)?[KMB]?$/;
 export function evaluateFigures(row) {
   if (!FIGURE_WIDTHS.includes(row.width) || !Array.isArray(row.cards)) return [];
   const where = `${row.role}@${row.width} ${row.path}`;
-  const e1 = E1_ROLES.includes(row.role) && E1_PATHS.includes(row.path);
+  const e1 = E1_ROLES.includes(row.role) && E1_PATHS.includes(pageOf(row));
   const f = [];
   for (const c of row.cards) {
     if (!(c.aboveFold || (e1 && c.costRow))) continue;
@@ -479,7 +526,7 @@ export function evaluatePhoneUx(row) {
     else if (c.kind === "secondary") f.push(`${where}: clipped secondary label "${label}" with no reachable full text`);
     else f.push(`${where}: clipped text "${label}"`);
   }
-  if (row.path === "/app" && Number.isFinite(width) && width <= PHONE_MAX_PX && Array.isArray(row.primaryActions)) {
+  if (pageOf(row) === "/app" && Number.isFinite(width) && width <= PHONE_MAX_PX && Array.isArray(row.primaryActions)) {
     const verb = PRIMARY_ACTION_VERB[row.role];
     const first = verb ? (row.primaryActions ?? []).find((a) => a.role === row.role) : null;
     const text = clipLabel(first?.text);
@@ -508,12 +555,14 @@ function clipLabel(text) {
  */
 export function evaluateCrawlRow(row, { budgetMs = PAGE_BUDGET_MS, phoneChecks = false } = {}) {
   const f = [];
+  // `where` and the stored row keep the full URL, query included. Page-type rules use the pathname.
   const where = `${row.role}@${row.width} ${row.path}`;
+  const page = pageOf(row);
   // S1: a load that threw is a FAIL row with its error, never a silent pass. Nothing else on it was measured.
   if (row.loadFailed) return [`${where}: ${row.error ?? "load failed"}`];
   if (row.error) f.push(`${where}: ${row.error}`);
   if (row.status !== 200) f.push(`${where}: navigation HTTP ${row.status}`);
-  if (row.final && row.final.split(/[?#]/)[0] !== row.path) f.push(`${where}: landed on ${row.final}`);
+  if (row.final && crawlLandedOff(row.path, row.final)) f.push(`${where}: landed on ${row.final}`);
   for (const r of row.responses4xx5xx ?? []) f.push(`${where}: HTTP ${r.status} ${r.url}`);
   for (const e of row.consoleErrors ?? []) f.push(`${where}: console error ${e}`);
   for (const e of row.pageErrors ?? []) f.push(`${where}: page error ${e}`);
@@ -523,22 +572,26 @@ export function evaluateCrawlRow(row, { budgetMs = PAGE_BUDGET_MS, phoneChecks =
   if (!(row.overflowPx <= 0)) f.push(`${where}: horizontal overflow ${row.overflowPx}px`);
   if (!(row.idleMs <= budgetMs)) f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget`);
   for (const h of row.emptyHits ?? []) {
-    if (!emptyHitAllowed({ path: row.path, ...h })) {
+    if (!emptyHitAllowed({ path: page, ...h })) {
       f.push(`${where}: empty state "${h.text}"${h.coNumber ? ` in ${h.coNumber} (${h.coStatus})` : ""}`);
     }
   }
   const c = row.seededCounts ?? {};
-  if (row.path === "/app" && !(c.portfolioRows > 0)) f.push(`${where}: portfolio has no job rows`);
+  if (page === "/app" && !(c.portfolioRows > 0)) f.push(`${where}: portfolio has no job rows`);
   // Cost-item drill-downs (#706) render the item's tiles, not the job cost tree; every other job path keeps the cost-rows rule.
   // Plan pages (#706, read-only) render the plan's status and lines.
   // A job schedule (5.1.0-c) is crawled with the same 1.5 s budget and the other per-load checks. It renders
   // the Gantt (`gantt-activity`), not the cost tree, the way a plan page renders plan status.
-  const costItemPage = /^\/app\/jobs\/[^/]+\/cost-items\/[^/]+$/.test(row.path);
-  const planPage = /^\/app\/jobs\/[^/]+\/plans\/[^/]+$/.test(row.path);
+  const costItemPage = /^\/app\/jobs\/[^/]+\/cost-items\/[^/]+$/.test(page);
+  const planPage = /^\/app\/jobs\/[^/]+\/plans\/[^/]+$/.test(page);
   // /changes renders the changes list (job-changes-full li), not the cost tree. ≥1 item is the seeded-row rule.
-  const changesPage = /^\/app\/jobs\/[^/]+\/changes$/.test(row.path);
-  const schedulePage = /^\/app\/jobs\/[^/]+\/schedule$/.test(row.path);
-  if (row.path.startsWith("/app/jobs/") && !costItemPage && !planPage && !changesPage && !schedulePage && !(c.costRows > 0)) f.push(`${where}: job has no cost rows`);
+  const changesPage = /^\/app\/jobs\/[^/]+\/changes$/.test(page);
+  const schedulePage = /^\/app\/jobs\/[^/]+\/schedule$/.test(page);
+  // A known category whose current estimate is zero renders no cost rows and the named empty
+  // `cost-category-empty`. That is the only case a job page may have zero cost rows. An unfiltered
+  // job page, `?category=zzz`, and a filtered page with neither rows nor that empty still fail.
+  const namedCategoryEmpty = crawlCategory(row.path) != null && (c.categoryEmpty > 0);
+  if (page.startsWith("/app/jobs/") && !costItemPage && !planPage && !changesPage && !schedulePage && !(c.costRows > 0) && !namedCategoryEmpty) f.push(`${where}: job has no cost rows`);
   if (costItemPage && !(c.costItemTiles > 0)) f.push(`${where}: cost item page has no budget tile`);
   if (planPage && !(c.planStatus > 0)) f.push(`${where}: plan page has no plan status`);
   if (changesPage && !(c.changeItems > 0)) f.push(`${where}: changes page has 0 items`);
