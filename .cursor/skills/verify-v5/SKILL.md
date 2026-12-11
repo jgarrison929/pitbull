@@ -53,6 +53,8 @@ For every seeded job page the nav crawl already visits, and for every role at 32
 
 Must-fail: `crawl-mustfail.test.mjs` serves the banner. The foreman's `?category=labor` banner that contains `CPI` fails. The `?category=material` banner without `CPI` passes. `checks.test.mjs` holds the same pair with no browser.
 
+The foreman CPI/SPI words (5.0.4-b check 2) run on every job page the crawl loads, including each cost category and the unfiltered page, whether or not phone checks are on. The category list is `COST_CATEGORIES` in `v5/src/lib/cost-category.ts` (`parseCostCategories`), not a shorter copy. `foremanCpiCoverageFailures` fails if the foreman was not actually checked at **390 and 1280** for every one of those categories and for `/app/jobs/<job>` with no query. A load that threw or hit the page watchdog counts as not checked.
+
 **Phone layout, only on an RC handover or with `--phone-checks`.** These run inside `evaluatePhoneUx`, which `evaluateCrawlRow` calls only when `phoneChecks` is true. That is on for `--rc` at version **5.0.4 or later**, and for an explicit `--phone-checks`. The default crawl and a 5.0.2 / 5.0.3 per-PR verify do not run them and do not record the observations. Missing observations are skipped, so a row from a default crawl still passes `evaluatePhoneUx`. Nothing here changes the existing `overflowPx` check or the 1.5 s page budget. The must-fail tests call `evaluatePhoneUx` directly.
 
 | Check | Passes when |
@@ -89,7 +91,7 @@ node .cursor/skills/verify-v5/default-commit.test.mjs     # scripted check (incl
 node .cursor/skills/verify-v5/status-ci-gate.test.mjs     # /status ci-gate must be pass
 node .cursor/skills/verify-v5/checks.test.mjs             # must-fail self-tests for every check below (no network)
 node .cursor/skills/verify-v5/target-guard.test.mjs       # remote gate: importing verify.mjs runs nothing; no --target on a remote URL exits 2 with 0 network calls; the local-only tools refuse remote URLs/DBs (all under a blocker)
-node .cursor/skills/verify-v5/crawl-mustfail.test.mjs     # real crawl vs a fake localhost site: 500s (incl. a Part C plan page, a /changes page and a /schedule page), ~1.6 s pages, a /changes page with 0 items, coming soon on /schedule, a schedule missing at one width, an excluded role's schedule link, stub, short drill-down discovery, a foreman ?category=labor banner that says CPI, … must fail; the clean ?category=material banner passes; seed child env has no VERIFY_TOKEN
+node .cursor/skills/verify-v5/crawl-mustfail.test.mjs     # real crawl vs a fake localhost site: 500s (incl. a Part C plan page, a /changes page and a /schedule page), ~1.6 s pages, a /changes page with 0 items, coming soon on /schedule, a schedule missing at one width, an excluded role's schedule link, stub, short drill-down discovery, a foreman ?category=labor banner that says CPI, … must fail; the clean ?category=material banner passes; a hung navigation becomes a watchdog FAIL and the next page still loads; a fast document plus a held request names the split; the #130 80-Tab cap is one FAIL; seed child env has no VERIFY_TOKEN
 node .cursor/skills/verify-v5/reset-mustfail.test.mjs     # reset timing in Chromium: stale seeded-at, no <main>, 0/5 rows, wrong/no redirect, slow must fail
 node .cursor/skills/verify-v5/portfolio-mustfail.test.mjs # portfolio step: late rows pass; 0, 3, 5, hidden, 0→4→5, 0→4→0 must fail
 node .cursor/skills/verify-v5/stress-seed-mustfail.test.mjs # passwords, the closed-port connection, and the stress-seed failure modes
@@ -151,6 +153,16 @@ Product visual snaps live under `v5/tests/e2e/visual.spec.ts-snapshots/` at `max
 | `--rc` | off | Full 40-char SHA of the `rc/<version>` head deployed to staging. Turns on the **RC flow** and the phone layout checks. Absent, the run stays on the per-PR flow and the phone layout checks stay off. |
 | `--rc-version` | `5.0.4` | Version the `--rc` SHA belongs to. `5.0.2` and `5.0.3` are refused even when `--rc` is omitted (they stay per PR). A version at or after 5.0.4 (`5.0.5`, `5.1.0`) is accepted with `--rc`. A version below 5.0.4 is refused. With no `--rc`, the default `5.0.4` does not start an RC run. |
 | `--phone-checks` | off | Run the phone layout checks on the nav crawl without an RC handover. The default crawl does not. |
+| `--page-deadline-ms` | `30000` | Hard deadline for each crawl navigation and page step (sign-in, goto, network idle, drill discovery, plan-link read). A frozen browser cannot hold it: the timer is not Playwright's. On expiry the row is a named `watchdog` FAIL (role, viewport, URL, elapsed ms, step name, `page.url()`), a screenshot and HTML are saved when the page still answers, and the crawl closes that context and continues. The run still prints `summary:` with the real check count. This flag does not change `--page-budget-ms`. |
+| `--crawl-progress-every` | `1` | Streaming crawl line at least this often. A watchdog or over-budget page is logged immediately even when this is higher. |
+
+## Page timing, streaming log, #130 tab cap
+
+Each crawled page records `navStartedAt`, `responseReceivedMs` (main document `response` event, or Navigation Timing `responseStart` when that event was missed), and `judgedLoadedMs`. Judged-loaded is the existing budget clock: wall time from `goto` until network idle, stored as `idleMs` as well. The 1,500 ms budget compares that full time. A document served in 79 ms with judged-loaded 12,364 ms still fails the budget. The failure and the streaming line add the split `server/response` vs `client/harness` after the response, and name the slowest pending wait and the slowest pending request (or the longest request seen, when nothing is still in flight).
+
+Those fields are on every crawl row, in `pages.jsonl` as each page finishes, and on a failure capture's JSON when the load fails. `run.log` and stdout get each check line and each crawl line as it happens (`writeSync`, so a pipe does not hold them until exit).
+
+**#130.** `runDeadClick130` tabs until `company-name` or `action-open`, and stops at 80 Tab presses. Hitting the cap records one `#130 tab cap` FAIL (focused element and URL). It does not throw. `#130 company name` and `#130 assistant card` still run.
 
 **Full SHAs everywhere.** Every commit comparison uses the full 40-char SHA (`shaMatches` in `checks.mjs`). When `/health` and `/status` expose a full 40-char deploy SHA, compare exactly. A legacy 12-char prefix must still be a prefix of the expected full SHA **and** `git rev-parse --verify <prefix>^{commit}` must resolve it to exactly that commit. An unknown or ambiguous prefix fails. `git fetch origin` first. `/status` also lists applied drizzle migration tags (Verify can read staging migration state without DB access).
 

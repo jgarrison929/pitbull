@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 import { evaluateCrawlRow, evaluatePhoneUx } from "./checks.mjs";
 import { captureFailure, REDACTED, redactedDocumentHtml, redactText, startFailureRecorder } from "./evidence.mjs";
 import { crawl, themeFailures, CRAWL_ROLES, CRAWL_WIDTHS, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_ROLE_ACCESS, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, schedulePath, scheduleWidths } from "./crawl.mjs";
+import { runDeadClick130 } from "./dead-click.mjs";
+import { createRunLog } from "./stream-log.mjs";
 import { drillCoverageFailures, drillDiscoveryFailures, drillLoadPlan, drillPath, loadSeedCrawlTargets, partCFailures } from "./drill.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -434,6 +436,14 @@ for (const width of [390, 1280]) {
     assert.ok(f.some((x) => re.test(x)), `${p}@${width} must fail with ${re}; got ${JSON.stringify(f)}`);
     lines.push(`FAILS as expected: ${p}@${width} → ${f.find((x) => re.test(x))}`);
   }
+}
+{
+  const slow = rows.find((r) => r.path === "/app/jobs/slow" && r.width === 390);
+  const line = evaluateCrawlRow(slow).find((x) => /ms > 1500 ms budget/.test(x));
+  assert.equal(slow.judgedLoadedMs, slow.idleMs);
+  assert.ok(slow.idleMs > 1500 && slow.idleMs < 2500, `slow page judged-loaded ${slow.idleMs}`);
+  assert.match(line, /response-received \d+ ms, judged-loaded \d+ ms \(server\/response \d+ ms, client\/harness \d+ ms after the response\)/);
+  lines.push(`FAILS as expected: /app/jobs/slow@390 split keeps the 1500 ms budget — ${line}`);
 }
 {
   const at = (role, width, category) => categoryRows.find((r) => r.role === role && r.width === width && r.path === `/app/jobs/26-010?category=${category}`);
@@ -1105,6 +1115,97 @@ let htmlCases = 0;
   assert.ok((rc.attributions ?? []).some((a) => a.name === "/status unreachable"), `rc.json must name /status unreachable; got ${JSON.stringify(rc.attributions)}`);
   lines.push(`FAILS as expected: /status unreachable → FAIL /status unreachable, rc.json sha ${rc.sha.slice(0, 12)}`);
   rmSync(path.join(repo, evidence[1]), { recursive: true, force: true });
+}
+{
+  // Watchdog: a page that never answers, then a page that does. The deadline is short here; the
+  // real default stays 30 s and does not move the 1,500 ms budget. A second page that sends its
+  // document and then holds one request stalls in networkidle with a fast response.
+  const stall = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/login") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<button data-testid="role-foreman" onclick="location.href='/app'">foreman</button>`);
+      return;
+    }
+    if (url.pathname === "/app" || url.pathname === "/after") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<main><p>after</p></main>");
+      return;
+    }
+    if (url.pathname === "/split") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<main><p>split</p><script>fetch("/api/hold")</script></main>`);
+      return;
+    }
+    if (url.pathname === "/cap") {
+      const buttons = Array.from({ length: 90 }, (_, i) => `<button type="button">tab ${i}</button>`).join("");
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<main>${buttons}<a data-testid="company-name" href="/app">Summit Highway &amp; Bridge</a><div data-testid="action-result"><a data-testid="action-open" href="/app/jobs/25-031" style="display:block;padding:12px"><p data-testid="action-summary">Cost variance on 25-031</p></a></div></main>`);
+      return;
+    }
+    if (url.pathname === "/hang" || url.pathname === "/api/hold") return;
+    res.writeHead(404);
+    res.end("no");
+  });
+  const sockets = new Set();
+  stall.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });
+  await new Promise((r) => stall.listen(0, "127.0.0.1", r));
+  const stallBase = `http://127.0.0.1:${stall.address().port}`;
+  const logDir = mkdtempSync(path.join(os.tmpdir(), "verify-watchdog-"));
+  const runLog = createRunLog(path.join(logDir, "run.log"));
+  const browser2 = await chromium.launch();
+  try {
+    const hungRows = await crawl(browser2, stallBase, { pages: ["/hang", "/after"], roles: ["foreman"], widths: [390], deadlineMs: 2500, log: runLog, progressEvery: 1 });
+    const hung = hungRows.find((r) => r.path === "/hang");
+    const after = hungRows.find((r) => r.path === "/after");
+    assert.ok(/watchdog step "goto"/.test(hung.error), hung.error);
+    assert.match(hung.error, /role foreman/);
+    assert.match(hung.error, /viewport 390/);
+    assert.match(hung.error, /url \/hang/);
+    assert.match(hung.error, /page\.url\(\) /);
+    assert.match(hung.error, /exceeded 2500 ms after \d+ ms/);
+    assert.equal(hung.loadFailed, true);
+    assert.equal(after.loadFailed, undefined);
+    assert.equal(after.status, 200);
+    const splitRows = await crawl(browser2, stallBase, { pages: ["/split"], roles: ["foreman"], widths: [1280], deadlineMs: 2500, log: runLog });
+    const split = splitRows[0];
+    assert.match(split.error, /watchdog step "networkidle"/);
+    assert.ok(split.responseReceivedMs != null && split.responseReceivedMs < 400, `response ${split.responseReceivedMs} ${split.error}`);
+    assert.ok(split.judgedLoadedMs >= 2500, `judged ${split.judgedLoadedMs}`);
+    assert.match(split.error, /server\/response \d+ ms, client\/harness \d+ ms after the response/);
+    assert.match(split.error, /slowest pending wait: networkidle/);
+    assert.match(split.error, /slowest pending request: GET .*\/api\/hold/);
+    const capPage = await browser2.newPage();
+    await capPage.goto(`${stallBase}/cap`);
+    const capLines = await runDeadClick130(capPage);
+    await capPage.close();
+    assert.equal(capLines.filter((line) => line.name === "#130 tab cap" && !line.ok).length, 1, JSON.stringify(capLines));
+    assert.ok(capLines.find((line) => line.name === "#130 company name"), "company check ran after the cap");
+    assert.ok(capLines.find((line) => line.name === "#130 assistant card"), "card check ran after the cap");
+    const checks = [
+      { name: "page watchdog", ok: false, detail: hung.error },
+      { name: "page continued", ok: after.status === 200, detail: after.path },
+      { name: "split after response", ok: false, detail: split.error },
+      ...capLines,
+    ];
+    for (const c of checks) runLog.write(`${c.ok ? "PASS" : "FAIL"} ${c.name} (${c.detail})`);
+    const failed = checks.filter((c) => !c.ok).length;
+    runLog.write(`summary: ${checks.length - failed}/${checks.length} checks passed, ${failed} failed, 0 warning(s)`);
+    const logged = readFileSync(path.join(logDir, "run.log"), "utf8");
+    assert.match(logged, /crawl foreman@390 \/hang/);
+    assert.match(logged, /watchdog step "goto"/);
+    assert.match(logged, /crawl foreman@1280 \/split/);
+    assert.match(logged, /response-received \d+ ms, judged-loaded/);
+    assert.match(logged, new RegExp(`summary: ${checks.length - failed}/${checks.length} checks passed, ${failed} failed`));
+    assert.ok(failed >= 2 && failed < checks.length, `true check count includes the fails and the passes; failed ${failed} of ${checks.length}`);
+    lines.push(`FAILS as expected: watchdog hang → ${hung.error.split("; ")[0]}; split response ${split.responseReceivedMs} ms then client stall; #130 cap is one FAIL and company/card still ran; summary ${checks.length - failed}/${checks.length}`);
+  } finally {
+    await browser2.close();
+    runLog.close();
+    stall.close();
+    for (const socket of sockets) socket.destroy();
+    rmSync(logDir, { recursive: true, force: true });
+  }
 }
 for (const l of lines) console.log(l);
 console.log(`ok: crawl-mustfail.test.mjs (${rows.length + roadmapRows.length + noMainRows.length + drillRows.length + partCRows.length + evRows.length + phoneBadRows.length + phoneRuleRows.length + phoneGatedRows.length + stripRows.length + stripGatedRows.length + scheduleRows.length + scheduleDenyRows.length + scheduleExcludedRows.length + schedulePhoneRows.length + schedulePhoneOffRows.length} fake page loads, ${htmlCases} real-Chromium .html redaction cases, ${flightCases} real-Chromium flight/URL redaction cases)`);

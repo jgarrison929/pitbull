@@ -1,5 +1,9 @@
 // Pure evaluators for verify-v5. No network, no Playwright: every function takes observed values
 // and returns failures, so checks.test.mjs can prove each one fails on bad input.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { pageTimingClause } from "./page-timing.mjs";
 
 /** Trust-bar banned words, matched case-insensitively against visible text (innerText). */
 export const BANNED_VISIBLE = [
@@ -76,9 +80,24 @@ export function emptyHitAllowed(hit) {
 
 export const PAGE_BUDGET_MS = 1500;
 
+/**
+ * Cost categories from the app (`v5/src/lib/cost-category.ts` `COST_CATEGORIES`), not a copied subset.
+ * The array literal is the source. A missing or empty list throws so the crawl fails closed.
+ */
+export function parseCostCategories(source) {
+  const m = String(source ?? "").match(/export const COST_CATEGORIES = \[([\s\S]*?)\]/);
+  if (!m) throw new Error("COST_CATEGORIES not found in cost-category source");
+  const categories = [...m[1].matchAll(/"([a-z0-9-]+)"/g)].map((hit) => hit[1]);
+  if (categories.length === 0) throw new Error("COST_CATEGORIES is empty");
+  return categories;
+}
+
+const costCategoryFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../v5/src/lib/cost-category.ts");
 /** Cost-code filters the nav crawl loads on every job page. `zzz` is crawled too and is not one of these. */
-export const COST_CATEGORY_FILTERS = ["labor", "material", "equipment", "sub"];
+export const COST_CATEGORY_FILTERS = parseCostCategories(readFileSync(costCategoryFile, "utf8"));
 export const COST_CATEGORY_JUNK = "zzz";
+/** Foreman CPI wording is required at these widths, plus the unfiltered job page. */
+export const FOREMAN_CPI_WIDTHS = [390, 1280];
 
 /** Pathname of a crawl URL. The query and hash stay on the row; page-type rules use this. */
 export function crawlPathname(href) {
@@ -307,7 +326,7 @@ export function evaluateCostIndexes(row) {
     if (AT_RISK_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees "At risk"`);
     const d = text.match(DOLLAR_DELTA);
     if (d) f.push(`${where}: 5.0.4-b check 2: foreman sees a dollar delta "${d[0]}"`);
-    if (!prose) {
+    if (!prose && !foremanJobPage(row)) {
       if (CPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees the word CPI`);
       if (SPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees the word SPI`);
     }
@@ -339,6 +358,49 @@ export function evaluateCostIndexes(row) {
       for (const id of ["job-cpi", "job-spi"]) {
         const n = ix.metricIds.filter((x) => x === id).length;
         if (n !== 1) f.push(`${where}: 5.0.4-b check 3: superintendent sees ${id} ${n} time(s) on 25-031 (want 1)`);
+      }
+    }
+  }
+  return f;
+}
+
+/** Pathname is a job page (`/app/jobs/<number>`), including a `?category=` filter. */
+function foremanJobPage(row) {
+  return /^\/app\/jobs\/[^/]+$/.test(pageOf(row));
+}
+
+/**
+ * 5.0.4-b check 2 on a foreman job page: the word CPI or SPI fails. Runs for every known cost
+ * category and for the unfiltered page, at every width, whether or not phone checks are on.
+ * Other foreman pages stay on evaluateCostIndexes (phone checks).
+ */
+export function foremanCategoryCpiWords(row) {
+  if (row.role !== "foreman" || !foremanJobPage(row)) return [];
+  const where = `${row.role}@${row.width} ${row.path}`;
+  const text = String(row.text ?? "");
+  const f = [];
+  if (CPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees the word CPI`);
+  if (SPI_WORD.test(text)) f.push(`${where}: 5.0.4-b check 2: foreman sees the word SPI`);
+  return f;
+}
+
+/**
+ * Every seeded job × (each app cost category + the unfiltered page) × 390 and 1280 has a foreman
+ * row whose text was actually read. A missing or unloaded row is a FAIL, not a skipped category.
+ */
+export function foremanCpiCoverageFailures(rows, { jobs, categories = COST_CATEGORY_FILTERS, widths = FOREMAN_CPI_WIDTHS } = {}) {
+  const f = [];
+  for (const job of jobs ?? []) {
+    const targets = [
+      { path: `/app/jobs/${job}`, label: "unfiltered" },
+      ...categories.map((category) => ({ path: `/app/jobs/${job}?category=${category}`, label: category })),
+    ];
+    for (const width of widths) {
+      for (const target of targets) {
+        const row = (rows ?? []).find((r) => r.role === "foreman" && r.width === width && r.path === target.path);
+        if (!row || row.loadFailed || typeof row.text !== "string") {
+          f.push(`foreman@${width} ${target.path}: ${target.label} CPI wording not checked`);
+        }
       }
     }
   }
@@ -570,7 +632,12 @@ export function evaluateCrawlRow(row, { budgetMs = PAGE_BUDGET_MS, phoneChecks =
   for (const m of row.errorBoundaryMarkers ?? []) f.push(`${where}: error boundary marker ${m}`);
   for (const h of bannedHits(row.text)) f.push(`${where}: banned "${h.match}" (${h.id})`);
   if (!(row.overflowPx <= 0)) f.push(`${where}: horizontal overflow ${row.overflowPx}px`);
-  if (!(row.idleMs <= budgetMs)) f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget`);
+  // The budget is judged-loaded time (idleMs, goto → network idle). The timing clause is diagnostic.
+  if (!(row.idleMs <= budgetMs)) {
+    const clause = pageTimingClause(row);
+    f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget${clause ? `; ${clause}` : ""}`);
+  }
+  f.push(...foremanCategoryCpiWords(row));
   for (const h of row.emptyHits ?? []) {
     if (!emptyHitAllowed({ path: page, ...h })) {
       f.push(`${where}: empty state "${h.text}"${h.coNumber ? ` in ${h.coNumber} (${h.coStatus})` : ""}`);
