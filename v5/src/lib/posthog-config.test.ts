@@ -80,6 +80,7 @@ describe("resolvePostHogClientConfig", () => {
       api_host: "https://us.i.posthog.com",
       disable_session_recording: true,
       capture_pageview: false,
+      capture_dead_clicks: true,
       person_profiles: "identified_only",
     });
     expect(opts.session_recording).toMatchObject({
@@ -154,6 +155,19 @@ describe("stripInputValuesFromCaptureEvent", () => {
     expect(els[0].attr__value).toBeUndefined();
     expect(els[0].value).toBeUndefined();
     expect(els[1].text).toBe("Go");
+  });
+});
+
+describe("postHogInitOptionsFromConfig", () => {
+  it("turns on dead-click capture", () => {
+    const config = resolvePostHogClientConfig({
+      key: "phc_test",
+      host: "https://us.i.posthog.com",
+      sessionRecording: undefined,
+    });
+    expect(postHogInitOptionsFromConfig(config!).capture_dead_clicks).toBe(
+      true,
+    );
   });
 });
 

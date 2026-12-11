@@ -14,6 +14,11 @@ describe("AppShell chrome links", () => {
     expect(src).toMatch(/Switch role/);
   });
 
+  it("links the company name to /app with a plain anchor", () => {
+    expect(src).toMatch(/<a\s+href="\/app"\s+data-testid="company-name"/);
+    expect(src).not.toMatch(/from ["']next\/link["']/);
+  });
+
   it("shell nav still lists Status and Changelog (plain NavLink destinations)", () => {
     // Crawl aborts were /app?_rsc= from docs pages; shell must keep these
     // routes as NavLink (already plain <a>) without reintroducing next/link.

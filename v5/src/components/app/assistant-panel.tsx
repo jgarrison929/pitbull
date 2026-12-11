@@ -127,50 +127,67 @@ export function AssistantPanel({
             shows the action it ran.
           </li>
         )}
-        {runs.map((r) => (
-          <li
-            key={r.id}
-            className="flex flex-col gap-1.5"
-            data-testid="action-run"
-            data-action={r.action}
-          >
-            <div className="ml-6 self-end rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-sm text-primary-foreground">
-              {r.prompt}
-            </div>
-            <div className="mr-6 rounded-2xl rounded-bl-sm border bg-background px-3 py-2 text-sm">
-              <p data-testid="action-summary">{r.summary}</p>
-              <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                <span
-                  className="rounded bg-muted px-1.5 py-0.5 text-foreground"
-                  data-testid="action-name"
-                >
-                  {actionRailLabel(
-                    r.action,
-                    r.args.job ?? r.args.requested ?? null,
-                    { refused: Boolean(r.args.refused) },
-                  )}
-                </span>
-                {r.args.job && r.args.requested === null && (
-                  <span data-testid="job-picked">job picked by the action</span>
-                )}
-                <span>
-                  {r.userName} · <LocalTime iso={r.createdAt} />
-                </span>
-                {r.args.href && (
-                  // Plain <a>: next/link still fires ?_rsc= after paint (even with
-                  // prefetch={false}) and the desktop rail is visible at lg+, so
-                  // those prefetches held cost-item networkidle in CI @1280.
-                  <a
-                    href={r.args.href}
-                    className="font-medium text-foreground underline underline-offset-2"
-                  >
-                    Open
-                  </a>
-                )}
+        {runs.map((r) => {
+          const label = actionRailLabel(
+            r.action,
+            r.args.job ?? r.args.requested ?? null,
+            { refused: Boolean(r.args.refused) },
+          );
+          return (
+            <li
+              key={r.id}
+              className="flex flex-col gap-1.5"
+              data-testid="action-run"
+              data-action={r.action}
+            >
+              <div className="ml-6 self-end rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-sm text-primary-foreground">
+                {r.prompt}
               </div>
-            </div>
-          </li>
-        ))}
+              <div
+                className={cn(
+                  "mr-6 rounded-2xl rounded-bl-sm border bg-background px-3 py-2 text-sm",
+                  // The Open link's ::after covers this card. Controls inside
+                  // stay above that layer so they keep their own clicks.
+                  r.args.href &&
+                    "relative has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring [&_button]:relative [&_button]:z-10 [&_input]:relative [&_input]:z-10 [&_select]:relative [&_select]:z-10 [&_textarea]:relative [&_textarea]:z-10",
+                )}
+                data-testid="action-result"
+              >
+                <p data-testid="action-summary">{r.summary}</p>
+                <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+                  <span
+                    className="rounded bg-muted px-1.5 py-0.5 text-foreground"
+                    data-testid="action-name"
+                  >
+                    {label}
+                  </span>
+                  {r.args.job && r.args.requested === null && (
+                    <span data-testid="job-picked">
+                      job picked by the action
+                    </span>
+                  )}
+                  <span>
+                    {r.userName} · <LocalTime iso={r.createdAt} />
+                  </span>
+                  {r.args.href && (
+                    // Plain <a>: next/link still fires ?_rsc= after paint (even with
+                    // prefetch={false}) and the desktop rail is visible at lg+, so
+                    // those prefetches held cost-item networkidle in CI @1280.
+                    // ::after stretches this same link over the result card.
+                    <a
+                      href={r.args.href}
+                      data-testid="action-open"
+                      aria-label={`Open ${label}`}
+                      className="font-medium text-foreground underline underline-offset-2 outline-none after:absolute after:inset-0 after:content-['']"
+                    >
+                      Open
+                    </a>
+                  )}
+                </div>
+              </div>
+            </li>
+          );
+        })}
         {pending && <li className="text-sm text-muted-foreground">Working…</li>}
         {state.help && (
           <li
