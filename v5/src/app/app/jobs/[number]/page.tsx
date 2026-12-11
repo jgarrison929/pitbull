@@ -14,13 +14,23 @@ import { ImportEstimateForm } from "@/components/app/import-estimate-form";
 import { JobNewPlanSlot } from "@/components/app/job-new-plan-slot";
 import { PlanCard } from "@/components/app/plan-card";
 import { ReportWorkForm } from "@/components/app/report-work-form";
+import {
+  COST_CATEGORIES,
+  COST_CATEGORY_LABEL,
+  categoryCents,
+  parseCostCategory,
+  type CostCategory,
+} from "@/lib/cost-category";
 import { mh, pct, usdShort } from "@/lib/ev";
 import { timedLoadJobPage } from "@/server/job-page";
 import { requireUser, type CurrentUser } from "@/server/session";
 import { runAction } from "@/app/app/assistant/actions";
 import { LocalTime } from "@/components/app/local-time";
 
-export default function JobPage({ params }: PageProps<"/app/jobs/[number]">) {
+export default function JobPage({
+  params,
+  searchParams,
+}: PageProps<"/app/jobs/[number]">) {
   return (
     <Suspense
       fallback={
@@ -30,7 +40,7 @@ export default function JobPage({ params }: PageProps<"/app/jobs/[number]">) {
         />
       }
     >
-      <Job params={params} />
+      <Job params={params} searchParams={searchParams} />
     </Suspense>
   );
 }
@@ -41,12 +51,17 @@ export default function JobPage({ params }: PageProps<"/app/jobs/[number]">) {
  */
 export async function Job({
   params,
+  searchParams,
   user: userOverride,
 }: {
   params: Promise<{ number: string }>;
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
   user?: CurrentUser;
 }) {
   const { number } = await params;
+  const categoryFilter = parseCostCategory(
+    (await searchParams)?.category,
+  );
   const user = userOverride ?? (await requireUser());
   const { data, timing: timingPayload } = await timedLoadJobPage(
     user.companyId,
@@ -483,23 +498,19 @@ export async function Job({
       >
         {p.job.estimateSource === "csv" ? (
           <>
-            Current estimate by category: labor{" "}
-            <span data-testid="estimate-labor">
-              <Money cents={jobMoney.ce.laborCents} />
-            </span>{" "}
-            · material{" "}
-            <span data-testid="estimate-material">
-              <Money cents={jobMoney.ce.materialCents} />
-            </span>{" "}
-            · equipment{" "}
-            <span data-testid="estimate-equipment">
-              <Money cents={jobMoney.ce.equipmentCents} />
-            </span>{" "}
-            · subcontract{" "}
-            <span data-testid="estimate-sub">
-              <Money cents={jobMoney.ce.subCents} />
-            </span>{" "}
-            ·{" "}
+            Current estimate by category:{" "}
+            {COST_CATEGORIES.map((category, i) => (
+              <span key={category}>
+                {i > 0 ? " · " : null}
+                <CategoryAmountLink
+                  jobNumber={p.job.number}
+                  category={category}
+                  cents={categoryCents(jobMoney.ce, category)}
+                  active={categoryFilter === category}
+                />
+              </span>
+            ))}
+            {" · "}
             <span data-testid="estimate-mh" data-milli={jobMoney.mhMilli}>
               {mh(jobMoney.mhMilli)} MH
             </span>
@@ -521,6 +532,7 @@ export async function Job({
         </Section>
       ) : null}
       <Section
+        id="cost-codes"
         title="Budget vs earned value by cost code"
         meta={
           <span className="block whitespace-normal">
@@ -540,6 +552,7 @@ export async function Job({
           defaultValueSet={estimateDraft ? "ce" : "cb"}
           estimateDraft={estimateDraft}
           jobNumber={p.job.number}
+          category={categoryFilter}
         />
       </Section>
       {coData ? (
@@ -582,5 +595,30 @@ export async function Job({
         )}
       </Section>
     </>
+  );
+}
+
+function CategoryAmountLink({
+  jobNumber,
+  category,
+  cents,
+  active,
+}: {
+  jobNumber: string;
+  category: CostCategory;
+  cents: number;
+  active: boolean;
+}) {
+  const word = category === "sub" ? "subcontract" : category;
+  return (
+    <Link
+      href={`/app/jobs/${jobNumber}?category=${category}#cost-codes`}
+      className="font-medium text-foreground underline underline-offset-2 hover:no-underline max-md:inline-flex max-md:min-h-6 max-md:min-w-6 max-md:items-center"
+      data-testid={`estimate-${category}`}
+      aria-current={active ? "page" : undefined}
+      title={`${COST_CATEGORY_LABEL[category]} cost codes on this job`}
+    >
+      {word} <Money cents={cents} />
+    </Link>
   );
 }
