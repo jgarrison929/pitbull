@@ -16,18 +16,36 @@ async function defaultCompany(page) {
   return page.evaluate(() => document.querySelector('[data-testid="company-name"]')?.getAttribute("href") ?? null);
 }
 
+/**
+ * The foreman home mounts two transcripts. The phone one (`assistant-page`) is `display: none` at
+ * 1280 and is first in the DOM. The desktop one is `assistant-rail`. A hit on the hidden card's
+ * empty box lands on the page chrome (`elementFromPoint` → no anchor). The e2e in
+ * `shell-links.spec.ts` scopes to the rail, scrolls that card into view, and hits the summary's
+ * vertical center. Same point here. The pass rule is still `action-open`.
+ */
 async function defaultCard(page) {
-  const card = page.locator ? page.locator('[data-testid="action-result"]:has([data-testid="action-open"])').first() : null;
-  if (card && card.scrollIntoViewIfNeeded) {
-    const n = card.count ? await card.count() : 1;
-    if (n > 0) await card.scrollIntoViewIfNeeded().catch(() => {});
+  if (page.locator) {
+    const railCard = page.locator('[data-testid="assistant-rail"] [data-testid="action-result"]:has([data-testid="action-open"])').first();
+    const anyCard = page.locator('[data-testid="action-result"]:has([data-testid="action-open"])').first();
+    const card = (await railCard.count()) ? railCard : anyCard;
+    if (await card.count()) await card.scrollIntoViewIfNeeded().catch(() => {});
   }
   return page.evaluate(() => {
-    const node = document.querySelector('[data-testid="action-result"]:has([data-testid="action-open"])');
+    const shown = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const panels = [...document.querySelectorAll('[data-testid="assistant-rail"], [data-testid="assistant-page"]')].filter(shown);
+    const root = panels.find((el) => el.getAttribute("data-testid") === "assistant-rail") ?? panels[0] ?? document;
+    const node = root.querySelector('[data-testid="action-result"]:has([data-testid="action-open"])');
     if (!node) return { missing: true };
     const summary = node.querySelector('[data-testid="action-summary"]') ?? node;
     const rect = summary.getBoundingClientRect();
-    const el = document.elementFromPoint(rect.left + Math.min(16, Math.max(1, rect.width / 2)), rect.top + Math.min(8, Math.max(1, rect.height / 2)));
+    const x = rect.left + Math.min(16, Math.max(1, rect.width / 2));
+    const y = rect.top + rect.height / 2;
+    const el = document.elementFromPoint(x, y);
     const anchor = el?.closest?.("a") ?? null;
     const open = node.querySelector('[data-testid="action-open"]');
     return {

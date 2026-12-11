@@ -162,7 +162,7 @@ Each crawled page records `navStartedAt`, `responseReceivedMs` (main document `r
 
 Those fields are on every crawl row, in `pages.jsonl` as each page finishes, and on a failure capture's JSON when the load fails. `run.log` and stdout get each check line and each crawl line as it happens (`writeSync`, so a pipe does not hold them until exit).
 
-**#130.** `runDeadClick130` tabs until `company-name` or `action-open`, and stops at 80 Tab presses. Hitting the cap records one `#130 tab cap` FAIL (focused element and URL). It does not throw. `#130 company name` and `#130 assistant card` still run.
+**#130.** `runDeadClick130` tabs until `company-name` or `action-open`, and stops at 80 Tab presses. Hitting the cap records one `#130 tab cap` FAIL (focused element and URL). It does not throw. `#130 company name` and `#130 assistant card` still run. The card hit uses the visible `assistant-rail` (the phone `assistant-page` transcript is in the DOM first and is `display: none` at 1280) and the summary's center, the same point as `v5/tests/e2e/shell-links.spec.ts`. The pass rule is still `action-open`.
 
 **Full SHAs everywhere.** Every commit comparison uses the full 40-char SHA (`shaMatches` in `checks.mjs`). When `/health` and `/status` expose a full 40-char deploy SHA, compare exactly. A legacy 12-char prefix must still be a prefix of the expected full SHA **and** `git rev-parse --verify <prefix>^{commit}` must resolve it to exactly that commit. An unknown or ambiguous prefix fails. `git fetch origin` first. `/status` also lists applied drizzle migration tags (Verify can read staging migration state without DB access).
 

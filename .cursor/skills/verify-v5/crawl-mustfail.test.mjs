@@ -1143,6 +1143,20 @@ let htmlCases = 0;
       res.end(`<main>${buttons}<a data-testid="company-name" href="/app">Summit Highway &amp; Bridge</a><div data-testid="action-result"><a data-testid="action-open" href="/app/jobs/25-031" style="display:block;padding:12px"><p data-testid="action-summary">Cost variance on 25-031</p></a></div></main>`);
       return;
     }
+    // Foreman /app at 1280: the phone transcript is first and display:none; the rail is the visible one.
+    if (url.pathname === "/two-transcripts") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(`<main>
+        <div data-testid="assistant-page" style="display:none"><div data-testid="action-result" style="position:relative"><p data-testid="action-summary">Hidden phone card</p><a data-testid="action-open" href="/app/jobs/99-999">Open</a></div></div>
+        <div data-testid="assistant-rail" style="position:relative;width:360px;margin-left:400px">
+          <div data-testid="action-result" style="position:relative;width:320px">
+            <p data-testid="action-summary" style="margin:0;padding:24px">Cost variance on 25-031</p>
+            <a data-testid="action-open" href="/app/jobs/25-031" style="position:absolute;inset:0">Open</a>
+          </div>
+        </div>
+      </main>`);
+      return;
+    }
     if (url.pathname === "/hang" || url.pathname === "/api/hold") return;
     res.writeHead(404);
     res.end("no");
@@ -1182,6 +1196,12 @@ let htmlCases = 0;
     assert.equal(capLines.filter((line) => line.name === "#130 tab cap" && !line.ok).length, 1, JSON.stringify(capLines));
     assert.ok(capLines.find((line) => line.name === "#130 company name"), "company check ran after the cap");
     assert.ok(capLines.find((line) => line.name === "#130 assistant card"), "card check ran after the cap");
+    const two = await browser2.newPage();
+    await two.goto(`${stallBase}/two-transcripts`);
+    const railHit = await runDeadClick130(two);
+    await two.close();
+    const card = railHit.find((line) => line.name === "#130 assistant card");
+    assert.equal(card?.ok, true, `visible rail card must hit action-open, not the hidden phone transcript; got ${card?.detail}`);
     const checks = [
       { name: "page watchdog", ok: false, detail: hung.error },
       { name: "page continued", ok: after.status === 200, detail: after.path },
@@ -1192,9 +1212,9 @@ let htmlCases = 0;
     const failed = checks.filter((c) => !c.ok).length;
     runLog.write(`summary: ${checks.length - failed}/${checks.length} checks passed, ${failed} failed, 0 warning(s)`);
     const logged = readFileSync(path.join(logDir, "run.log"), "utf8");
-    assert.match(logged, /crawl foreman@390 \/hang/);
+    assert.match(logged, /crawl watchdog foreman@390 \/hang/);
     assert.match(logged, /watchdog step "goto"/);
-    assert.match(logged, /crawl foreman@1280 \/split/);
+    assert.match(logged, /crawl watchdog foreman@1280 \/split/);
     assert.match(logged, /response-received \d+ ms, judged-loaded/);
     assert.match(logged, new RegExp(`summary: ${checks.length - failed}/${checks.length} checks passed, ${failed} failed`));
     assert.ok(failed >= 2 && failed < checks.length, `true check count includes the fails and the passes; failed ${failed} of ${checks.length}`);
