@@ -21,6 +21,8 @@ export const WRITE_ACTIONS = [
   "progressClaim.lock",
   "estimate.importCsv",
   "estimate.approve",
+  "schedule.importXer",
+  "schedule.importMspXml",
   "costItem.setPmPercent",
   "costItem.setMilestone",
   "costItem.setForecastMethod",
