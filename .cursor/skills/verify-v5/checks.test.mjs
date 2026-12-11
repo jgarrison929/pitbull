@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   commitResults,
+  E1_PATHS,
   expectedCommitFor,
   newestV5Tag,
   resolveTarget,
@@ -25,6 +26,7 @@ import {
   runStep,
   MIN_INPUT_FONT_PX,
   MIN_SECONDARY_FONT_PX,
+  MIN_BODY_FONT_PX,
   MIN_TAP_PX,
   PHONE_MAX_PX,
   PHONE_OVERFLOW_WIDTHS,
@@ -32,9 +34,18 @@ import {
   secondaryReachable,
   shaMatches,
   textHasMoney,
+  evaluateFigures,
+  isRollupToggle,
+  srOnlyHidden,
 } from "./checks.mjs";
+import { evaluateJourney504, JOURNEYS504, superApproveDoneFailures } from "./journey504.mjs";
+import { sinceLockText } from "./e6.mjs";
 import { parseLsRemoteTags } from "./main-ci.mjs";
+import { evaluateCostIndexes, evaluateNextSteps, evaluateTitlesAndLabels, NEXT_STEP_VERBS, PURPOSE_MAX_CHARS, PURPOSE_MIN_CHARS } from "./checks.mjs";
+import { AXE_PASSES, C8_TAGS, evaluateAxeRows, loadAxeSource, TOGGLE_NAME } from "./axe.mjs";
+import { contextFor, crawl504Want, E1_EXTRA, e1ExtraCoverageFailures, SPEC_504_SIZES, SPEC_504_THEMES, spec504LoadCount, THEME_COOKIE, themeFailures } from "./crawl.mjs";
 import { CONFIRM_DIALOG_CANCEL, CONFIRM_DIALOG_CONFIRM, CONFIRM_DIALOG_ROLE, CONFIRM_GRACE_MS, confirmDecision, confirmIfDialog, watchForDialog } from "./confirm-dialog.mjs";
+import { countJourneyTaps, evaluateJourneyTaps, JOURNEY_TAP_LIMIT } from "./journeys.mjs";
 import { parsePostgresUrl } from "./db-url.mjs";
 import { capRawText, captureFailure, RAW_TEXT_CAP, redactHeaders, redactText, redactUrl, safeJson, secretValues, startFailureRecorder } from "./evidence.mjs";
 import { evaluateResetTimes, RESET_BUDGET_MS, RESET_IDLE_CAP_MS, RESET_IDLE_MS, RESET_SAMPLES, RESET_TIMEOUT_MS, runResetTimeStep } from "./reset-time.mjs";
@@ -53,6 +64,7 @@ import {
   appliedMigrationTags,
   evaluateAppliedJournal,
   evaluateRcAcceptance,
+  SPEC504_EXECUTED_ITEMS,
   evaluateRcHead,
   evaluateRcMigrations,
   journalAppliesCleanly,
@@ -62,7 +74,10 @@ import {
   parseRcMerges,
   phoneChecksEnabled,
   readRcHistory,
+  readStatusColorHits,
   resolveRcMode,
+  STATUS_COLOR_PATTERN,
+  statusColorCheck,
 } from "./rc.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +86,24 @@ const mustFail = (name, failures) => {
   assert.ok(failures.length > 0, `must-fail case passed: ${name}`);
   results.push(`FAILS as expected: ${name} → ${failures[0]}`);
 };
+// 5.0.4-g moved to 5.0.5 (Joshua via lead, docs PR #95). Spec-conditional, full strength either way: if the spec has a
+// "### Checks for 5.0.4-g" section, acceptanceItems has g items and the rc checks list "acceptance 5.0.4-g" (not ok
+// until executed); if it doesn't, neither has any g item, so a stale g check can't linger.
+const G_SECTION = /^### Checks for 5\.0\.4-g\b/m;
+function gCoverageFailures(specText, rcChecks) {
+  const f = [];
+  const gItems = acceptanceItems(specText).filter((i) => i.section === "5.0.4-g");
+  const gChecks = (rcChecks ?? []).filter((c) => /^acceptance 5\.0\.4-g\b/.test(c.name));
+  if (G_SECTION.test(specText)) {
+    if (!gItems.length) f.push("spec has ### Checks for 5.0.4-g but acceptanceItems found no g item");
+    if (!gChecks.length) f.push("spec has ### Checks for 5.0.4-g but the rc checks have no acceptance 5.0.4-g item");
+    for (const c of gChecks) if (c.ok) f.push(`${c.name} is ok without being executed`);
+  } else {
+    if (gItems.length) f.push(`spec has no 5.0.4-g section but acceptanceItems found ${gItems.length} g item(s)`);
+    for (const c of gChecks) f.push(`stray ${c.name} in the rc checks, but the spec has no 5.0.4-g section`);
+  }
+  return f;
+}
 const mustPass = (name, failures) => {
   assert.deepEqual(failures, [], `good case failed: ${name}`);
   results.push(`passes: ${name}`);
@@ -149,7 +182,8 @@ assert.equal(emptyHitAllowed({ path: "/app/jobs/25-031", ...draft }), false);
   assert.equal(PHONE_MAX_PX, 480);
   assert.equal(DESKTOP_MIN_PX, 768);
   assert.equal(MIN_TAP_PX, 44);
-  assert.equal(MIN_SECONDARY_FONT_PX, 12);
+  assert.equal(MIN_SECONDARY_FONT_PX, 14);
+  assert.equal(MIN_BODY_FONT_PX, 16);
   assert.equal(MIN_INPUT_FONT_PX, 16);
   assert.deepEqual(Object.keys(PRIMARY_ACTION_VERB), ["executive", "pm", "superintendent", "foreman"]);
   const src = readFileSync(path.join(here, "checks.mjs"), "utf8");
@@ -158,7 +192,8 @@ assert.equal(emptyHitAllowed({ path: "/app/jobs/25-031", ...draft }), false);
     ["PHONE_MAX_PX", "480"],
     ["DESKTOP_MIN_PX", "768"],
     ["MIN_TAP_PX", "44"],
-    ["MIN_SECONDARY_FONT_PX", "12"],
+    ["MIN_SECONDARY_FONT_PX", "14"],
+    ["MIN_BODY_FONT_PX", "16"],
     ["MIN_INPUT_FONT_PX", "16"],
   ]) {
     assert.equal((src.match(new RegExp(`\\b${name}\\s*=`, "g")) ?? []).length, 1, `${name} assigned once`);
@@ -183,8 +218,25 @@ assert.equal(emptyHitAllowed({ path: "/app/jobs/25-031", ...draft }), false);
   assert.doesNotMatch(crawlSrc, /data-clip='secondary'\], header/, "a header is not a secondary label");
   const phone = {
     ...good, width: 320, docScrollWidth: 320, viewportWidth: 320,
-    tapMisses: [], textMisses: [], clips: [], primaryActions: [],
+    tapMisses: [], textMisses: [], clips: [], primaryActions: [], pastRight: { count: 0, items: [] }, scrollX: [],
   };
+  // Whole-page right edge (lead review of #84): any visible element past clientWidth at 320/390, outside [data-scroll-x].
+  {
+    const hit = { tag: "div", testid: "kpi-strip", text: "EAC $1.2M", right: 402, clientWidth: 390 };
+    const past = evaluatePhoneUx({ ...phone, width: 390, docScrollWidth: 390, viewportWidth: 390, pastRight: { count: 1, items: [hit] } });
+    mustFail("element past clientWidth outside job-strip at 390", past);
+    assert.match(past.join("\n"), /div\[data-testid="kpi-strip"\] "EAC \$1\.2M" right 402 > clientWidth 390/);
+    const many = evaluatePhoneUx({ ...phone, pastRight: { count: 30, items: [{ ...hit, right: 330, clientWidth: 320 }] } });
+    assert.ok(many.some((x) => /30 elements past the right edge, 1 listed/.test(x)), JSON.stringify(many));
+    const sx = evaluatePhoneUx({ ...phone, scrollX: [{ tag: "div", testid: "cost-table", text: "03-210 Footing" }] });
+    mustFail("visible [data-scroll-x] on a phone", sx);
+    assert.match(sx.join("\n"), /visible \[data-scroll-x\] div\[data-testid="cost-table"\]/);
+    const missing = evaluatePhoneUx({ ...phone, pastRight: undefined, scrollX: undefined });
+    mustFail("right-edge scan not recorded", missing);
+    assert.ok(missing.some((x) => /right-edge scan not recorded/.test(x)) && missing.some((x) => /\[data-scroll-x\] scan not recorded/.test(x)));
+    mustPass("right edge outside the phone widths is not this clause", evaluatePhoneUx({ ...phone, width: 1280, docScrollWidth: 1280, viewportWidth: 1280, pastRight: { count: 1, items: [{ ...hit, right: 1400, clientWidth: 1280 }] }, scrollX: [{ tag: "div", testid: null, text: "x" }] }));
+    assert.match(crawlSrc, /el\.closest\("\[data-scroll-x\]"\) \|\| !shown\(el\)/, "the right-edge scan skips only [data-scroll-x] regions and hidden elements");
+  }
   const allowedSecondary = { kind: "secondary", text: "Cedar Creek Bridge", reachable: true, ellipsis: true };
   mustPass("phone observations within the floors", evaluatePhoneUx(phone));
   mustPass(
@@ -238,6 +290,9 @@ assert.equal(emptyHitAllowed({ path: "/app/jobs/25-031", ...draft }), false);
   mustFail("tap target 44×43.9", evaluatePhoneUx({ ...phone, tapMisses: [{ tag: "a", w: 44, h: 43.9, text: "Portfolio" }] }));
   mustPass("tap target exactly 44×44 is not a miss", evaluatePhoneUx(phone));
   mustFail("secondary text 11px", evaluatePhoneUx({ ...phone, textMisses: [{ kind: "secondary", px: 11, text: "Portfolio" }] }));
+  // 5.0.4-c check 2 (main 4c9d3539): the floor is 14 px, so 13 px (passed under the old 12 px floor) fails.
+  mustFail("secondary text 13px (5.0.4-c check 2 floor 14)", evaluatePhoneUx({ ...phone, textMisses: [{ kind: "secondary", px: 13, text: "Portfolio" }] }));
+  mustFail("body text p 15px (5.0.4-c check 2 body 16)", evaluatePhoneUx({ ...phone, textMisses: [{ kind: "body", tag: "p", px: 15, text: "Paragraph" }] }));
   mustFail("input text 14px", evaluatePhoneUx({ ...phone, textMisses: [{ kind: "input", px: 14, text: "Hours" }] }));
   mustFail("clipped money, even with a title", evaluatePhoneUx({ ...phone, clips: [{ kind: "money", text: "$1,234.56", reachable: true, ellipsis: true }] }));
   mustFail("clipped money at 1280", evaluatePhoneUx({ ...phone, width: 1280, clips: [{ kind: "money", text: "$1,234.56", reachable: true, ellipsis: true }] }));
@@ -475,9 +530,11 @@ mustFail("M5 reset did not restore", evaluateM5({ ...m5good, afterReset: { ...m5
   mustFail("schedule page ERP", evaluateCrawlRow({ ...sched, text: "Export to ERP" }));
   mustFail("schedule page error boundary", evaluateCrawlRow({ ...sched, text: "Application error: a client-side exception has occurred" }));
   mustFail("job page still needs cost rows", evaluateCrawlRow({ ...good, seededCounts: { costRows: 0, activityRows: 5 } }));
-  const clipped = { ...sched, width: 320, clips: [{ kind: "money", text: "$1,234.56", ellipsis: true, reachable: false }], clipCount: 1 };
+  const clipped = { ...sched, width: 320, clips: [{ kind: "money", text: "$1,234.56", ellipsis: true, reachable: false }], clipCount: 1, pastRight: { count: 0, items: [] }, scrollX: [] };
   mustPass("schedule clip ignored when phone checks are off", evaluateCrawlRow(clipped));
-  mustFail("schedule clip fails when phone checks are on", evaluateCrawlRow(clipped, { phoneChecks: true }));
+  const schedClip = evaluateCrawlRow(clipped, { phoneChecks: true });
+  mustFail("schedule clip fails when phone checks are on", schedClip);
+  assert.ok(schedClip.some((x) => /\$1,234\.56/.test(x)), `the money clip itself must be the failure; got ${JSON.stringify(schedClip)}`);
 
   const jobRow = (job, links, role = "pm", width = 390) => ({
     role, width, path: `/app/jobs/${job}`, scheduleLinks: links,
@@ -1913,16 +1970,47 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
 
   const spec = readFileSync(path.join(here, "../../../docs/v5/specs/5.0.4-clear-next-steps-and-mobile-polish.md"), "utf8");
   const items = acceptanceItems(spec);
-  for (const section of ["5.0.4-0", "5.0.4-a", "5.0.4-b", "5.0.4-c", "5.0.4-d", "5.0.4-e", "5.0.4-f", "5.0.4-g"]) {
+  // 5.0.4-g (guided demo path) moved to 5.0.5 (Joshua via lead, docs PR #95), so it is not a required section; it is
+  // judged spec-conditionally by gCoverageFailures below (present → its items required; absent → none allowed).
+  for (const section of ["5.0.4-0", "5.0.4-a", "5.0.4-b", "5.0.4-c", "5.0.4-d", "5.0.4-e", "5.0.4-f"]) {
     assert.ok(items.some((item) => item.section === section), `missing acceptance section ${section}`);
   }
+  const SPEC_HAS_G = G_SECTION.test(spec);
   assert.equal(items.filter((item) => item.section === "5.0.4-f").length, 1);
+  // Spec now has a numbered check under ### Checks for 5.0.4-f (#78/#80); acceptanceItems uses that title.
   assert.equal(items.find((item) => item.section === "5.0.4-f").title, "Plan lines as cards on phones.");
   assert.deepEqual(acceptanceItems("### Checks for 5.0.4-z\n\nA paragraph with no numbered titles.\n\n## Next\n"), [{ section: "5.0.4-z", title: "Checks for 5.0.4-z" }]);
   const pending = evaluateRcAcceptance(items, ["5.0.4-0"]);
   assert.ok(!pending.some((line) => line.startsWith("5.0.4-0:")));
   assert.ok(pending.some((line) => line.startsWith("5.0.4-a:") && line.includes("not executed")));
   assert.ok(pending.some((line) => line.startsWith("5.0.4-f:") && line.includes("not executed")));
+  // skm2b: executed 5.0.4 items count as executed one by one; the field intel and g-3 items stay "not executed".
+  {
+    const spec80 = readFileSync(path.join(here, "../../../docs/v5/specs/5.0.4-clear-next-steps-and-mobile-polish.md"), "utf8");
+    const all = acceptanceItems(spec80);
+    const left = evaluateRcAcceptance(all, ["5.0.4-0", ...SPEC504_EXECUTED_ITEMS]);
+    assert.ok(all.some((i) => i.section === "5.0.4-i"), "rc/5.0.4 carries the #80 spec (5.0.4-i present)");
+    assert.deepEqual(left, [], "every #80 acceptance item is executed (field504.mjs covers d 2/10/3+11 and g-3)");
+    // With 5.0.4-g in the spec the dropped item is g-3 (as before #95); without it, a d item stands in.
+    const dropped = SPEC_HAS_G ? "5.0.4-g: State is real." : "5.0.4-d: Must still pass: field intel checks 3 and 11.";
+    const droppedRe = SPEC_HAS_G ? /State is real/ : /field intel checks 3 and 11/;
+    assert.ok(evaluateRcAcceptance(all, ["5.0.4-0", ...SPEC504_EXECUTED_ITEMS.filter((x) => x !== dropped)]).some((l) => droppedRe.test(l)), "an item dropped from the executed list is reported not executed");
+    assert.ok(evaluateRcAcceptance(all, ["5.0.4-a: Seeded count."]).every((l) => !l.includes('"Seeded count."')));
+  }
+  // e-6 (spec #89, main 9497f7e9): the 5.0.4-e checks section, copied verbatim from 9497f7e9 (rc/5.0.4 gets the spec
+  // text with #88). Its 6 items are all executed; dropping e-6 from the list reports it; and the list entry is backed by
+  // a real step (e6.mjs runE6 + evaluateE6 in verify.mjs), not a name.
+  {
+    const e = acceptanceItems(readFileSync(path.join(here, "fixtures/spec-9497f7e9-5.0.4-e-checks.md"), "utf8"));
+    assert.equal(e.length, 6);
+    assert.deepEqual(e[5], { section: "5.0.4-e", title: "AC stays at the cutoff after an approval." });
+    assert.deepEqual(evaluateRcAcceptance(e, ["5.0.4-0", ...SPEC504_EXECUTED_ITEMS]), [], "every 5.0.4-e item at 9497f7e9 (e-6 included) is executed");
+    assert.deepEqual(evaluateRcAcceptance(e, ["5.0.4-0", ...SPEC504_EXECUTED_ITEMS.filter((x) => !/AC stays at the cutoff/.test(x))]), ['5.0.4-e: "AC stays at the cutoff after an approval." is not executed']);
+    const v = readFileSync(path.join(here, "verify.mjs"), "utf8");
+    const block = v.slice(v.indexOf("if (phoneChecks) {"), v.indexOf("rcSignals.executed504 = true"));
+    assert.match(block, /await step\(E6_NAME, async \(\) => \{\s*const o = await runE6\(browser, base\);\s*const failures = evaluateE6\(o\);/, "e-6 runs as a real step before executed504 is set");
+    assert.match(block, /check\(E6_NAME, failures\.length === 0/, "e-6 PASS only with no failures");
+  }
   const history = {
     branch: "rc/5.0.4",
     merges,
@@ -1964,7 +2052,24 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   assert.equal(cleanCrawl.find((c) => c.name === "acceptance 5.0.4-0").ok, true);
   assert.equal(cleanCrawl.find((c) => c.name === "ellipsis/clipping at ≤480").ok, true);
   assert.equal(cleanCrawl.find((c) => c.name === "rc migrations apply and the app is healthy").ok, true);
-  assert.ok(cleanCrawl.some((c) => c.name === "acceptance 5.0.4-g" && !c.ok));
+  // 5.0.4-g, spec-conditional (docs PR #95): on this spec, g present → its acceptance check is listed and not ok;
+  // g absent → no acceptance 5.0.4-g check at all.
+  assert.deepEqual(gCoverageFailures(spec, cleanCrawl), [], `5.0.4-g coverage on this branch's spec (g section ${SPEC_HAS_G ? "present" : "absent"})`);
+  {
+    // Both branches on fixtures, whatever this branch's spec says.
+    const A = "### Checks for 5.0.4-a\n\n1. **Seeded count.** One.\n\n";
+    const G = "### Checks for 5.0.4-g\n\n1. **Links work.** One.\n2. **State is real.** Two.\n\n";
+    const withG = `${A}${G}## Next\n`;
+    const noG = `${A}## Next\n`;
+    const rcFor = (md) => buildRcChecks({ history: { ...history, added: [], spec: md }, crawlRan: true, crawlFailures: [], migrationsLabel: "(none)", healthOk: true });
+    mustPass("5.0.4-g fixture: spec with g → acceptance 5.0.4-g listed (not executed)", gCoverageFailures(withG, rcFor(withG)));
+    mustPass("5.0.4-g fixture: spec without g → no g item", gCoverageFailures(noG, rcFor(noG)));
+    mustFail("5.0.4-g fixture: spec with g but the g items dropped", gCoverageFailures(withG, rcFor(withG).filter((c) => !/^acceptance 5\.0\.4-g\b/.test(c.name))));
+    mustFail("5.0.4-g fixture: spec without g plus an injected stray g item", gCoverageFailures(noG, [...rcFor(noG), { name: "acceptance 5.0.4-g", ok: false, detail: '5.0.4-g: "Links work." is not executed' }]));
+    mustFail("5.0.4-g fixture: spec with g whose g check claims ok", gCoverageFailures(withG, rcFor(withG).map((c) => (/^acceptance 5\.0\.4-g\b/.test(c.name) ? { ...c, ok: true } : c))));
+    assert.ok(gCoverageFailures(noG, [...rcFor(noG), { name: "acceptance 5.0.4-g", ok: false, detail: "x" }]).some((l) => /stray/.test(l)));
+    assert.equal(acceptanceItems(withG).filter((i) => i.section === "5.0.4-g").length, 2);
+  }
   results.push("passes: 5.0.4-0 is executed by the crawl; 5.0.4-a through 5.0.4-g stay not executed; a desktop clip is not the ≤480 check");
 
   const sha = "9".repeat(40);
@@ -2110,10 +2215,15 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   assert.deepEqual([r.dialog, r.outcome, f.calls.confirm, f.calls.waitHidden], [false, "settled", 0, 0]);
   assert.equal(r.waitedMs, 400);
 
-  // #65: the dialog opens, confirm is clicked exactly once, then the dialog must hide.
-  f = fake({ dialogAt: 200 });
+  // #65: the dialog opens, confirm is clicked exactly once, then the dialog must hide and (S10) the posted state show.
+  f = fake({ dialogAt: 200, settledAt: 250 });
   r = await confirmIfDialog(f.page, opts(f, { settled: f.settled }));
   assert.deepEqual([r.dialog, f.calls.confirm, f.calls.cancel, f.calls.waitHidden], [true, 1, 0, 1]);
+  assert.ok(f.at() >= 250, `S10: confirmIfDialog returned at ${f.at()} ms, before the posted state at 250 ms`);
+
+  // S10 must-fail: confirmed and hidden, but the posted state never shows (an aborted or failed save): throw.
+  f = fake({ dialogAt: 200 });
+  await assert.rejects(confirmIfDialog(f.page, opts(f, { settled: f.settled, timeout: 1500 })), /ConfirmDialog confirmed, but the posted state did not appear within 1500 ms/);
 
   // Both visible on the same poll (dialog over an already-updated card): still confirm.
   f = fake({ dialogAt: 100, settledAt: 100 });
@@ -2144,7 +2254,7 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   assert.deepEqual([r.dialog, f.calls.confirm], [true, 1], "a dialog inside the grace window is confirmed");
 
   // A read that throws mid-navigation is one not-visible poll; a strict-mode violation is rethrown.
-  f = fake({ dialogAt: 0, visibleThrows: ["Execution context was destroyed"] });
+  f = fake({ dialogAt: 0, settledAt: 50, visibleThrows: ["Execution context was destroyed"] });
   r = await confirmIfDialog(f.page, opts(f, { settled: f.settled }));
   assert.deepEqual([r.dialog, f.calls.confirm], [true, 1]);
   f = fake({ dialogAt: 0, visibleThrows: ["strict mode violation: getByRole('alertdialog') resolved to 2 elements"] });
@@ -2156,25 +2266,89 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   assert.deepEqual([w.outcome, w.waitedMs, f.calls.confirm, f.calls.cancel], ["dialog", 300, 0, 0]);
 
   // Every skill drive that clicks a confirmed action calls confirmIfDialog right after the click.
-  const TRIGGER = /co-(approve|reject|void)\b|remove-plan-line|approve-report|return-report|name: \/\^(Approve|Reject|Void|Remove)\$\/|name: "(Approve report|Return to foreman|Remove|Reject|Void)"/;
-  const drives = readdirSync(here).filter((n) => n.endsWith(".mjs") && !n.endsWith(".test.mjs") && n !== "confirm-dialog.mustfail.mjs" && n !== "confirm-dialog.mjs");
-  let triggers = 0;
-  for (const name of drives) {
-    const lines = readFileSync(path.join(here, name), "utf8").split("\n");
+  // PR #65: CO approve/reject/void, plan-line remove, plan approve/return. PR #71: Approve estimate
+  // (approve-estimate) and Lock Period (lock-claim) on the job page.
+  const TRIGGER = /co-(approve|reject|void)\b|remove-plan-line|approve-report|return-report|approve-estimate|lock-claim|name: \/\^(Approve|Reject|Void|Remove)\$\/|name: \/\^?(Approve estimate|Lock( Period| \\w)?)|name: "(Approve report|Return to foreman|Remove|Reject|Void|Approve estimate|Lock Period[^"]*)"|getByText\("(Approve estimate|Lock Period[^"]*)"\)/;
+  const scanDrive = (src) => {
+    const lines = src.split("\n");
+    const out = { triggers: 0, bypass: [] };
     lines.forEach((line, i) => {
       if (!TRIGGER.test(line) || !line.includes(".click(")) return;
-      triggers++;
-      const next = lines.slice(i + 1, i + 4).join("\n");
-      assert.match(next, /await confirmIfDialog\(page,/, `${name}:${i + 1} clicks a confirmed action without confirmIfDialog`);
+      out.triggers++;
+      if (!/await confirmIfDialog\(page,/.test(lines.slice(i + 1, i + 4).join("\n"))) out.bypass.push(i + 1);
     });
+    return out;
+  };
+  // The scan itself must catch a bypass (bad twin) and pass the routed drive (good twin), for each #71 trigger.
+  const twins = [
+    ['await page.getByTestId("approve-estimate").click();', "Approve estimate (test id)"],
+    ['await page.getByTestId("lock-claim").click();', "Lock Period (test id)"],
+    ['await page.getByRole("button", { name: /^Approve estimate$/ }).click();', "Approve estimate (role name)"],
+    ['await page.getByRole("button", { name: "Lock Period 2" }).click();', "Lock Period (role name)"],
+    ['await page.getByRole("button", { name: /^Lock Period 2$/ }).click();', "Lock Period (role regex)"],
+  ];
+  for (const [click, label] of twins) {
+    const bad = scanDrive(`    ${click}\n    await page.waitForFunction(() => true, null, { timeout: T });\n`);
+    assert.deepEqual([bad.triggers, bad.bypass.length], [1, 1], `scan must flag a ${label} click that bypasses confirmIfDialog`);
+    const good = scanDrive(`    ${click}\n    await confirmIfDialog(page, { settled: s, timeout: T });\n`);
+    assert.deepEqual([good.triggers, good.bypass.length], [1, 0], `scan must pass a ${label} click routed through confirmIfDialog`);
   }
-  assert.ok(triggers >= 1, "the CO-001 approve drive in numbers.mjs is found by the trigger scan");
+  const drives = readdirSync(here).filter((n) => n.endsWith(".mjs") && !n.endsWith(".test.mjs") && !n.endsWith(".mustfail.mjs") && n !== "confirm-dialog.mjs");
+  assert.ok(drives.includes("numbers.mjs") && !drives.includes("job-confirm.mustfail.mjs"), "drive list: numbers.mjs in, must-fail probes out");
+  let triggers = 0;
+  const kinds = new Set();
+  for (const name of drives) {
+    const src = readFileSync(path.join(here, name), "utf8");
+    const r = scanDrive(src);
+    triggers += r.triggers;
+    for (const k of ["approve-estimate", "lock-claim", "co-card"]) if (src.includes(k)) kinds.add(k);
+    assert.deepEqual(r.bypass, [], `${name}: line(s) ${r.bypass.join(", ")} click a confirmed action without confirmIfDialog`);
+  }
+  assert.ok(triggers >= 2, "the CO-001 approve drive and the M2 Approve estimate drive in numbers.mjs are found by the trigger scan");
+  assert.ok(kinds.has("approve-estimate"), "the M2 Approve estimate click is in a scanned drive");
   const numbersSrc = readFileSync(path.join(here, "numbers.mjs"), "utf8");
   assert.match(
     numbersSrc,
     /await card\.getByRole\("button", \{ name: \/\^Approve\$\/ \}\)\.click\(\);\n.*\n    await confirmIfDialog\(page, \{ settled: byLabel\(page\.locator\('\[data-testid="co-card"\]\[data-status="approved"\]'\)\)\.first\(\), timeout: T \}\);\n    await byLabel\(page\.locator\('\[data-testid="co-card"\]\[data-status="approved"\]'\)\)\.first\(\)\.waitFor\(\{ timeout: T \}\);/,
   );
-  results.push(`passes: confirmIfDialog confirms only a present ConfirmDialog, throws when confirm fails or the dialog stays, ${triggers} confirmed-action click(s) in the drives call it`);
+  // M2: confirm, then the unchanged approved-status wait (the M2 pass rule lives in evaluateM2, untouched).
+  assert.match(
+    numbersSrc,
+    /await page\.getByTestId\("approve-estimate"\)\.click\(\);\n.*\n    await confirmIfDialog\(page, \{ settled: page\.locator\('\[data-testid="estimate-status"\]\[data-status="approved"\]'\), timeout: T \}\);\n    await page\.waitForFunction\(\n      \(\) => document\.querySelector\('\[data-testid="estimate-status"\]'\)\?\.getAttribute\("data-status"\) === "approved",/,
+  );
+  results.push(`passes: confirmIfDialog confirms only a present ConfirmDialog, throws when confirm fails or the dialog stays, ${triggers} confirmed-action click(s) in the drives call it (incl. M2 Approve estimate), the scan flags ${twins.length} Approve estimate / Lock Period bypass twins`);
+}
+
+// ---- journey tap rule: a ConfirmDialog confirm click confirmIfDialog saw open is not a tap (once per action) ----
+{
+  assert.equal(JOURNEY_TAP_LIMIT, 3);
+  const tap = (label) => ({ kind: "tap", label });
+  const conf = (action, o = {}) => ({ kind: "confirm", action, sawOpen: true, role: "alertdialog", label: `confirm ${action}`, ...o });
+  const real = [tap("role card pm"), tap("25-031"), tap("co-approve CO-001")];
+  // control: 3 real taps + the one confirm of a dialog that was seen open → 3 counted, 1 excluded
+  let c = countJourneyTaps([...real, conf("co-approve CO-001")]);
+  assert.deepEqual([c.counted, c.excluded.map((e) => e.label)], [3, ["confirm co-approve CO-001"]]);
+  assert.deepEqual(evaluateJourneyTaps([...real, conf("co-approve CO-001")]), []);
+  assert.deepEqual(evaluateJourneyTaps(real), [], "no dialog (before #65/#71): 3 taps pass");
+  assert.equal(countJourneyTaps([...real, conf("x", { role: "dialog" })]).counted, 3, "role=dialog is a dialog too");
+  // (e) one extra non-confirm tap still FAILs, with or without the excluded confirm (no blanket +1)
+  assert.match(evaluateJourneyTaps([real[0], tap("user menu (extra)"), ...real.slice(1)]).join(), /4 counted taps > 3/);
+  assert.match(evaluateJourneyTaps([real[0], tap("user menu (extra)"), ...real.slice(1), conf("co-approve CO-001")]).join(), /4 counted taps > 3/);
+  // (f) a second confirm click on the same action is counted
+  c = countJourneyTaps([...real, conf("co-approve CO-001"), conf("co-approve CO-001", { label: "confirm again" })]);
+  assert.deepEqual([c.counted, c.excluded.length], [4, 1]);
+  assert.match(evaluateJourneyTaps([...real, conf("a"), conf("a")]).join(), /4 counted taps > 3 .*confirm a/);
+  // a confirm the helper did not see open, or not on a dialog role, or with no action id, is an ordinary tap
+  for (const bad of [conf("a", { sawOpen: false }), conf("a", { role: "button" }), conf("a", { role: undefined }), conf("", {}), { kind: "tap", label: "confirm-looking tap", action: "a", sawOpen: true, role: "alertdialog" }]) {
+    assert.equal(countJourneyTaps([...real, bad]).counted, 4, `not exempt: ${JSON.stringify(bad)}`);
+  }
+  // one exemption per action, not per journey: two different confirmed actions each drop one click
+  assert.equal(countJourneyTaps([tap("a"), conf("x"), conf("y")]).counted, 1);
+  // journeys.mjs: the real path routes the trigger through confirmIfDialog and logs only what it saw open
+  const js = readFileSync(path.join(here, "journeys.mjs"), "utf8");
+  assert.match(js, /await log\.tap\(t\.locator, t\.action\);[\s\S]{0,1200}const r = await confirmIfDialog\(page, \{ settled: t\.settled, timeout: T \}\);\n\s*dialog = r\.dialog;\n\s*log\.confirmed\(t\.action, r\);/);
+  assert.match(js, /if \(r\.dialog\) entries\.push\(\{ kind: "confirm", action, sawOpen: true/);
+  results.push("passes: journey taps exclude only one seen-open ConfirmDialog confirm per action; FAILS as expected: one extra tap (4 > 3), a second confirm on the same action (4 > 3), unseen/non-dialog confirms counted");
 }
 
 // ---- every skill test is named in the Run-it block and in a ci.yml job ----
@@ -2196,6 +2370,168 @@ const sev = (r, s) => r.results.filter((x) => x.severity === s);
   assert.match(skill, /pass \(stale/);
   assert.match(skill, /nothing may create, start, or stop a container/);
   results.push(`passes: ${tests.length} skill tests are named in Run-it and in ci.yml; stale ci-gate and staging run conditions are documented`);
+}
+
+// ---- PR verify/journey-e6-harness (rc/5.0.4 --rc at ab74c4f3, #88 comment 6457589799) ----
+// Review round 2: the spec #93 (main 9d05bd8d) fixtures are the spec's own lines, unedited, and rc/5.0.4 (merged into
+// this branch) carries the same text in docs/v5/specs. d-4 line 360, d-5 lines 363-366, e-6 lines 391-392.
+{
+  const specPath = path.join(here, "../../../docs/v5/specs/5.0.4-clear-next-steps-and-mobile-polish.md");
+  const specText = readFileSync(specPath, "utf8");
+  for (const f of ["spec-9d05bd8d-5.0.4-d-checks.md", "spec-9d05bd8d-5.0.4-e-check6.md", "spec-9d05bd8d-5.0.4-e-installed-card.md"]) {
+    for (const line of readFileSync(path.join(here, "fixtures", f), "utf8").split("\n").filter(Boolean)) assert.ok(specText.includes(line), `${f} line is in docs/v5/specs verbatim: ${line.slice(0, 60)}`);
+  }
+  const d = readFileSync(path.join(here, "fixtures/spec-9d05bd8d-5.0.4-d-checks.md"), "utf8");
+  for (const q of [
+    "- **Dedupe is by plan plus report day.** \"Exactly once\" means one queued report posts once across retries, however many Retry presses or resends there are. A second crew's report on the same day, for a different plan, is a separate report: it posts, and its report row stays visible. The report-row count above matches Culvert Crew A's summary only, so another crew's row neither fails nor satisfies it.",
+    "the foreman reports 12 CY, the superintendent returns it with a reason, the foreman resubmits, and the superintendent approves.",
+    "- **Before the foreman reports.** `cost-item-installed` reads \"248 CY\", and `cost-item-qty-since-lock` has count 0. `<P>` is 25-031's latest locked period, which is Period 1 after **Reset demo**.",
+    "- **After the approval.** `cost-item-installed` still reads \"248 CY\", the claimed quantity, until the next lock. `cost-item-qty-since-lock` is visible, its `data-qty-milli` is `12000`, and its `innerText`, with whitespace collapsed, equals `+12 CY posted since <P> lock`.",
+    "- **Every role sees it.** The superintendent, PM, executive, and foreman each see the same line with the same `data-qty-milli`.",
+  ]) assert.ok(d.includes(q), `spec #93 d-4/d-5 text quoted verbatim: ${q.slice(0, 60)}`);
+  results.push("passes: spec #93 (9d05bd8d) fixtures match docs/v5/specs on this branch; d-4 line 360, d-5 lines 363-366 and e-6 line 391-392 quoted verbatim");
+}
+// 1. Journey "superintendent: approve the seeded 24-118 report" follows spec #89 (main 9497f7e9), quoted verbatim from
+//    the fixtures (copied unedited from 9497f7e9): AC stays at the cutoff, the approved cost shows on job-ac-since-lock.
+{
+  const ruleText = readFileSync(path.join(here, "fixtures/spec-9497f7e9-5.0.4-e-ac-card.md"), "utf8");
+  const checkText = readFileSync(path.join(here, "fixtures/spec-9497f7e9-5.0.4-e-checks.md"), "utf8");
+  const SPEC89 = {
+    rule: "The job page Actual cost (AC) card (`job-actual`) shows AC at the locked cutoff, the same basis as CPI and EAC. Its figure does not move when a report is approved, only when the next period is locked.",
+    line: "When cost posted after the latest lock is more than $0, the card adds a second line that reads exactly `+$X posted since Period N lock`.",
+    title: "6. **AC stays at the cutoff after an approval.**",
+    after: "**After, as the superintendent, the PM, and the executive.** `job-ac-since-lock` is visible, and its `data-cents` equals the before value plus the approved report's cost, to the cent. Its `innerText`, with whitespace collapsed, equals `+<usdCents(data-cents)> posted since Period 1 lock`, because 24-118's latest locked period after reset is Period 1.",
+    unchanged: "**Unchanged, as the PM.** `job-actual` `[data-cents]`, the `job-cpi-index` text, and `job-eac` `data-cents` equal their before values exactly. They change only when the PM locks Period 2.",
+  };
+  assert.ok(ruleText.includes(SPEC89.rule) && ruleText.includes(SPEC89.line), "spec #89 AC-card rule quoted verbatim");
+  for (const k of ["title", "after", "unchanged"]) assert.ok(checkText.includes(SPEC89[k]), `spec #89 e-6 text "${k}" quoted verbatim`);
+  // Spec #93 (main 9d05bd8d) line 392, copied unedited into fixtures/spec-9d05bd8d-5.0.4-e-check6.md: the e-6 readings
+  // are taken at 1280×800, and the approved cost is the desktop cost-tree-scroll's approval-pending sum.
+  const e6Text93 = readFileSync(path.join(here, "fixtures/spec-9d05bd8d-5.0.4-e-check6.md"), "utf8");
+  for (const q of ["6. **AC stays at the cutoff after an approval.** At 1280×800, light, after **Reset demo**, on `/app/jobs/24-118`, using the seeded `reported` plan for Interchange Crew 1:",
+    "As the superintendent, read the sum of `data-cents` over `[data-testid=\"cost-tree-scroll\"] [data-testid^=\"approval-pending-\"]`. That sum is the approved report's cost, and it must be more than 0."]) assert.ok(e6Text93.includes(q), `spec #93 e-6 text quoted verbatim: ${q.slice(0, 60)}`);
+  const J = JOURNEYS504["super-approve"];
+  const hook = (o = {}) => ({ path: "/app", count: 1, hooks: ["a"], others: [], isTarget: true, targetRole: J.role, target: "a", firstStepIsHook: true, ...o });
+  // ab74c4f3's AC on 24-118 (3079353280¢) and e-6's measured approved cost on that run (+668800¢), split over 2 items.
+  // Review round 2 (spec #93, main 9d05bd8d, line 392 "At 1280×800"): the journey runs at 390×844 here, and its 24-118
+  // readings are taken at 1280×800 (readE6AtDesktop), where cost-tree-scroll renders the approval-pending rows. A
+  // reading taken at the 390 journey size has no desktop pending rows (only cost-tree-scroll-mobile renders) and FAILS.
+  const AC = 3079353280, APPROVED = [400000, 268800], SUM = 668800;
+  const DESK = { width: 1280, height: 800 };
+  const reading = (o = {}) => ({ path: "/app/jobs/24-118", actual: AC, cpiText: "0.97", eac: 3290000000, since: { count: 0, visible: false, cents: null, rawCents: null, text: null }, pending: { count: 2, cents: APPROVED, codes: ["03-210", "04-450"] }, readAt: DESK, ...o });
+  const line = (cents, text = sinceLockText(cents)) => ({ count: 1, visible: true, cents, rawCents: String(cents), text });
+  const after = (o = {}) => reading({ pending: { count: 0, cents: [], codes: [] }, since: line(SUM), ...o });
+  const run = (doneState, o = {}) => evaluateJourney504({ key: "super-approve", name: J.name, role: J.role, width: 390, height: 844, limit: 3, entries: [{ kind: "tap", label: "role card" }, { kind: "tap", label: "next step" }, { kind: "tap", label: "action" }], bad: [], posts: 1, firstActionTaps: 1, scrollNeed: 0, landed: "/app/jobs/24-118#plan-77", deadEnd: { nextStep: false, done: false, forward: true, path: "/app/jobs/24-118" }, appHook: { ...hook(), tappedIndex: 0 }, targetFound: true, actionHook: hook({ path: "/app/jobs/24-118" }), doneState: { settled: true, ...doneState }, ...o });
+  assert.equal(sinceLockText(SUM), "+$6,688.00 posted since Period 1 lock");
+  mustPass("journey super-approve (#89): AC unchanged, since-lock 0 → +$6,688.00 = approved cost (390×844 journey, 1280×800 readings)", run({ before: reading(), after: after() }));
+  mustPass("journey super-approve at 1280×800 (journey and readings both 1280×800)", run({ before: reading(), after: after() }, { width: 1280, height: 800 }));
+  mustPass("journey super-approve (#89): since-lock already $50.00 before → $50.00 + approved", run({ before: reading({ since: line(5000) }), after: after({ since: line(5000 + SUM) }) }));
+  const bad = (name, ds, re, o) => { const f = run(ds, o); assert.ok(f.some((x) => re.test(x)), `${name} must FAIL with ${re}; got ${JSON.stringify(f)}`); results.push(`FAILS as expected: ${name} → ${f.find((x) => re.test(x))}`); };
+  bad("journey super-approve (a): job-actual rises by the approved cost (the old 'want a rise' pass)", { before: reading(), after: after({ actual: AC + SUM }) }, /done state: job-actual 3079353280¢ → 3080022080¢ after the approval \(want unchanged/);
+  bad("journey super-approve (a'): job-actual rises and since-lock never appears (#88's live AC card)", { before: reading(), after: after({ actual: AC + SUM, since: { count: 0, visible: false, cents: null, rawCents: null, text: null } }) }, /job-ac-since-lock missing \(want 668800¢\)/);
+  bad("journey super-approve (b): job-ac-since-lock unchanged (absent before and after)", { before: reading(), after: after({ since: { count: 0, visible: false, cents: null, rawCents: null, text: null } }) }, /superintendent after approval: job-ac-since-lock missing \(want 668800¢\)/);
+  bad("journey super-approve (b'): job-ac-since-lock unchanged at $50.00", { before: reading({ since: line(5000) }), after: after({ since: line(5000) }) }, /job-ac-since-lock data-cents 5000 \(want 5000 \+ 668800 = 673800¢\)/);
+  bad("journey super-approve (c): since-lock rises by 1¢ too much", { before: reading(), after: after({ since: line(SUM + 1) }) }, /job-ac-since-lock data-cents 668801 \(want 0 \+ 668800 = 668800¢\)/);
+  bad("journey super-approve (c'): since-lock rises by one item only (400000¢)", { before: reading(), after: after({ since: line(400000) }) }, /job-ac-since-lock data-cents 400000 \(want 0 \+ 668800 = 668800¢\)/);
+  bad("journey super-approve: since-lock text names Period 2", { before: reading(), after: after({ since: line(SUM, "+$6,688.00 posted since Period 2 lock") }) }, /reads "\+\$6,688\.00 posted since Period 2 lock" \(want "\+\$6,688\.00 posted since Period 1 lock"\)/);
+  bad("journey super-approve: since-lock present but hidden", { before: reading(), after: after({ since: { ...line(SUM), visible: false } }) }, /job-ac-since-lock is not visible/);
+  bad("journey super-approve: no approval-pending cost before (approved cost unreadable)", { before: reading({ pending: { count: 0, cents: [], codes: [] } }), after: after() }, /superintendent before: no \[data-testid\^="approval-pending-"\]/);
+  bad("journey super-approve: CPI moves", { before: reading(), after: after({ cpiText: "0.96" }) }, /job-cpi-index "0\.97" → "0\.96"/);
+  bad("journey super-approve: EAC moves", { before: reading(), after: after({ eac: 3290000000 + SUM }) }, /job-eac 3290000000¢ → 3290668800¢/);
+  bad("journey super-approve: since-lock rendered at $0 before", { before: reading({ since: line(0, "+$0.00 posted since Period 1 lock") }), after: after() }, /before: job-ac-since-lock is rendered with data-cents "0"/);
+  bad("journey super-approve: job-eac unreadable before and after (equal nulls must not pass)", { before: reading({ eac: null }), after: after({ eac: null }) }, /job-eac before the approval unreadable/);
+  bad("journey super-approve: job-cpi-index unreadable before and after", { before: reading({ cpiText: null }), after: after({ cpiText: null }) }, /job-cpi-index before the approval unreadable/);
+  bad("journey super-approve: job-actual unreadable before", { before: reading({ actual: null }), after: after({ actual: null }) }, /job-actual before the approval unreadable/);
+  bad("journey super-approve: approve posts twice (unchanged rule)", { before: reading(), after: after() }, /approve posted 2 time\(s\)/, { posts: 2 });
+  bad("journey super-approve: no done state read", {}, /job-actual before the approval unreadable/);
+  // The lead's false FAIL at 390×844: the readings taken at the journey size, where cost-tree-scroll has no pending rows.
+  const at390 = { width: 390, height: 844 };
+  bad("journey super-approve 390×844: before read at the journey size (no desktop pending rows)", { before: reading({ readAt: at390, pending: { count: 0, cents: [], codes: [] } }), after: after({ readAt: at390 }) }, /done state, before: 24-118 read at 390×844 \(want 1280×800, spec #93 line 392\)/);
+  bad("journey super-approve 390×844: after read at the journey size", { before: reading(), after: after({ readAt: at390 }) }, /done state, after: 24-118 read at 390×844 \(want 1280×800/);
+  bad("journey super-approve: reading size unknown", { before: reading({ readAt: undefined }), after: after() }, /done state, before: 24-118 read at an unknown size/);
+  // The old rule is gone: the #89-correct case no longer fails "want a rise".
+  assert.ok(!run({ before: reading(), after: after() }).some((x) => /want a rise/.test(x)));
+  assert.equal(superApproveDoneFailures({ before: reading(), after: after() }, "w").length, 0);
+}
+
+// 2. e-1 phone cost rows: a roll-up holds a tree toggle, not an aria-expanded money button (exact-money.tsx).
+{
+  const attrs = (tag) => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+  // The same rule crawl.mjs runs in the page: any `button[aria-expanded]` in the row that isRollupToggle accepts.
+  const rollupOf = (rowHtml) => [...rowHtml.matchAll(/<button\b[^>]*>/g)].map((m) => attrs(m[0])).filter((a) => "aria-expanded" in a)
+    .some((a) => isRollupToggle({ ariaExpanded: a["aria-expanded"], dataCents: a["data-cents"] ?? null, testid: a["data-testid"] ?? null }));
+  const oldRollupOf = (rowHtml) => /<button\b[^>]*\baria-expanded=/.test(rowHtml); // ab74c4f3: card.querySelector("button[aria-expanded]")
+  // Markup as the product renders it at ab74c4f3 (exact-money.tsx money-exact-toggle; cost-table.tsx phone tree toggle).
+  const MONEY = (c, s, x) => `<button type="button" data-cents="${c}" title="${x}" data-testid="money-exact-toggle" aria-expanded="false" aria-label="Compact ${s}. Show exact.">${s}</button>`;
+  const LEAF = `<div data-testid="cost-tree-row" data-code="02-100">${MONEY(39500000, "$395K", "$395,000.00")}${MONEY(41000000, "$410K", "$410,000.00")}</div>`;
+  const TOGGLE = `<button type="button" aria-expanded="true" aria-controls="cost-tree-phone-02" aria-label="Collapse 02 Earthwork"><svg></svg></button>`;
+  const ROLLUP = `<div data-testid="cost-tree-row" data-code="02">${TOGGLE}${MONEY(200000000, "$2.0M", "$2,000,000.00")}</div>`;
+  const MONEY_NO_TESTID = `<div data-testid="cost-tree-row"><button data-cents="100" aria-expanded="false" aria-label="Compact $1. Show exact.">$1</button></div>`;
+  assert.equal(oldRollupOf(LEAF), true, "the ab74c4f3 selector counted a leaf row with only money buttons as a roll-up");
+  assert.equal(rollupOf(LEAF), false, "a row whose only aria-expanded buttons are money buttons is not a roll-up");
+  assert.equal(rollupOf(MONEY_NO_TESTID), false, "a data-cents aria-expanded button is money, testid or not");
+  assert.equal(rollupOf(ROLLUP), true, "a row with the real tree toggle (Collapse 02 Earthwork) is a roll-up");
+  assert.equal(rollupOf(`<div data-testid="cost-tree-row"><button aria-expanded="false"></button></div>`), true, "an unnamed toggle without data-cents still counts (i-3 names it)");
+  const fig = (rollup, money) => evaluateFigures({ role: "executive", width: 320, path: "/app/jobs/24-118", cards: [{ testid: "cost-tree-row", code: "02", top: 900, aboveFold: false, costRow: true, rollup, primary: 1, secondary: 2, stray: [], money }] });
+  mustPass("e-1 roll-up 02 with usdShort money, title and data-cents", fig(rollupOf(ROLLUP), [{ text: "$2.0M", cents: "200000000", title: "$2,000,000.00" }]));
+  mustFail("e-1 real roll-up row with exact money (breaks usdShort)", fig(rollupOf(ROLLUP), [{ text: "$2,000,000.00", cents: "200000000", title: "$2,000,000.00" }]).filter((x) => /roll-up cost-tree-row 02 "\$2,000,000\.00" is not usdShort/.test(x)));
+  mustFail("e-1 real roll-up row whose money lacks a title", fig(rollupOf(ROLLUP), [{ text: "$2.0M", cents: "200000000", title: null }]).filter((x) => /lacks title or data-cents/.test(x)));
+  mustFail("e-1 real roll-up row with no money", fig(rollupOf(ROLLUP), []).filter((x) => /roll-up cost-tree-row 02 has no \[data-cents\] money/.test(x)));
+  // A money-only leaf row is not judged by the roll-up clause (its money is never recorded as roll-up money).
+  assert.deepEqual(fig(rollupOf(LEAF), undefined).filter((x) => /roll-up/.test(x)), [], "a money-only leaf row gets no roll-up lines");
+  results.push("passes: e-1 roll-up = tree toggle (Collapse 02 Earthwork); money-only rows (Compact $395K. Show exact.) are not roll-ups, though ab74c4f3's selector counted them");
+}
+
+// 3. Clip classifier: status by the element itself (or a pill it holds), not an ancestor card's data-status.
+{
+  const clipFails = (clip, width = 320) => evaluatePhoneUx({ role: "superintendent", width, path: "/app/jobs/24-118", clips: [clip] }).filter((x) => /clipped/.test(x));
+  // ab74c4f3: the activity span in report-work-form.tsx (max-[480px]:truncate, title = text) inside plan-card[data-status].
+  const activity = { statusInBox: false, statusAncestor: true, centsInBox: false, moneyText: false, headerInBox: false, titleInBox: false, secondaryBox: false };
+  assert.equal(classifyClip({ ...activity, statusInBox: true }), "status", "the ab74c4f3 input (statusInBox from el.closest) said status");
+  assert.equal(classifyClip(activity), "text", "an activity name inside a data-status card is text");
+  assert.equal(classifyClip({ ...activity, secondaryBox: true }), "text", "text under a data-status ancestor is never a secondary label (no new exemption)");
+  assert.equal(classifyClip({ statusInBox: true }), "status", "a real pill (own data-status) is a status pill");
+  assert.equal(classifyClip({ statusInBox: true, statusAncestor: true }), "status");
+  for (const t of ["HMA binder course, north approach", "Trench excavation, station 42+00"]) {
+    const f = clipFails({ kind: classifyClip(activity), text: t, ellipsis: true, reachable: true });
+    assert.ok(f.some((x) => x.includes(`clipped text "${t.slice(0, 40)}"`)), `${t} must FAIL as text at 320; got ${JSON.stringify(f)}`);
+    results.push(`FAILS as expected: ellipsized activity name in a data-status card → kind text → ${f[0]}`);
+  }
+  for (const w of [320, 390, 600, 1280]) assert.ok(clipFails({ kind: "text", text: "HMA binder course, north approach", ellipsis: true, reachable: true }, w).length > 0, `text clip FAILs at ${w}`);
+  mustFail("real ellipsized status pill 'At risk' → kind status", clipFails({ kind: classifyClip({ statusInBox: true }), text: "At risk", ellipsis: true, reachable: true }).filter((x) => /clipped status pill "At risk"/.test(x)));
+}
+
+// 4. sr-only: only the full visually-hidden pattern is exempt (Tailwind v4 sr-only, or clip: rect(0 0 0 0)).
+{
+  const TW4 = { position: "absolute", overflowX: "hidden", overflowY: "hidden", clip: "auto", clipPath: "inset(50%)", width: 1, height: 1 };
+  assert.equal(srOnlyHidden(TW4), true, "Tailwind v4 sr-only (the /status <dl>) is sr-only");
+  assert.equal(srOnlyHidden({ ...TW4, clipPath: "none", clip: "rect(0px, 0px, 0px, 0px)" }), true, "clip: rect(0 0 0 0) sr-only");
+  assert.equal(srOnlyHidden({ ...TW4, clipPath: "none", clip: "rect(0px 0px 0px 0px)" }), true);
+  assert.equal(srOnlyHidden({ ...TW4, width: 0, height: 0 }), true);
+  const fakes = {
+    "1px tall, 200px wide, ellipsis, static, no clip": { position: "static", overflowX: "hidden", overflowY: "hidden", clip: "auto", clipPath: "none", width: 200, height: 1 },
+    "1px × 1px absolute overflow hidden but no clip / clip-path": { ...TW4, clipPath: "none" },
+    "full pattern but 200px wide": { ...TW4, width: 200 },
+    "full pattern but 20px tall": { ...TW4, height: 20 },
+    "full pattern but position static": { ...TW4, position: "static" },
+    "full pattern but position relative": { ...TW4, position: "relative" },
+    "full pattern but overflow-y visible": { ...TW4, overflowY: "visible" },
+    "full pattern but overflow-x visible": { ...TW4, overflowX: "visible" },
+    "clip-path inset(10%)": { ...TW4, clipPath: "inset(10%)" },
+    "clip rect(0px, 100px, 20px, 0px)": { ...TW4, clipPath: "none", clip: "rect(0px, 100px, 20px, 0px)" },
+    "size unreadable": { ...TW4, width: undefined },
+  };
+  for (const [name, s] of Object.entries(fakes)) { assert.equal(srOnlyHidden(s), false, `${name} is not sr-only`); results.push(`FAILS as expected (not exempt): ${name}`); }
+  // The visible commit line on /status is a normal clip: still a FAIL when it ellipsizes.
+  const f = evaluatePhoneUx({ role: "pm", width: 320, path: "/status", clips: [{ kind: "text", text: "ab74c4f3fec33369acbd907e13bef3239db7302d", ellipsis: true, reachable: true }] });
+  mustFail("visible ellipsized /status commit line", f.filter((x) => /clipped text "ab74c4f3/.test(x)));
+  // crawl.mjs never exempts status-commit-visible, applies the exemption before counting, and keeps sr-only
+  // descendants from hiding a container's own clip.
+  const crawlSrc = readFileSync(path.join(here, "crawl.mjs"), "utf8");
+  assert.match(crawlSrc, /const VISIBLE_COMMIT = '\[data-testid="status-commit-visible"\]';/);
+  assert.match(crawlSrc, /if \(el\.matches\(VISIBLE_COMMIT\) \|\| el\.closest\(VISIBLE_COMMIT\) \|\| el\.querySelector\(VISIBLE_COMMIT\)\) return false;/);
+  assert.match(crawlSrc, /\.some\(countedClip\) && !hidesProtected\(el\)/);
+  results.push("passes: Tailwind v4 / rect(0 0 0 0) sr-only exempt; 11 partial patterns are not; the visible /status commit line is never exempt");
 }
 
 for (const line of results) console.log(line);
@@ -2393,4 +2729,200 @@ console.log(`ok: checks.test.mjs (${results.length} cases)`);
   assert.ok(isUiPath("v5/src/app/x.tsx") && isUiPath("v5/src/components/a.tsx") && isUiPath("v5/x.css") && isUiPath("v5/tests/e2e/visual.spec.ts-snapshots/a.png"));
   assert.ok(!isUiPath("v5/src/server/x.ts") && !isUiPath(".cursor/skills/verify-v5/checks.mjs"));
   assert.ok(evaluateBeforeAfter({ body: "x" }).failures.length === 1);
+}
+// ---- 5.0.4-c check 5 (main 4c9d3539): no text-amber-/text-red-/text-green-/bg-amber- under v5/src/{components,app} ----
+{
+  assert.equal(STATUS_COLOR_PATTERN, "text-(amber|red|green)-|bg-amber-");
+  const repo = mkdtempSync(path.join(os.tmpdir(), "pv-c5-"));
+  const g = (args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  g(["init", "-q"]);
+  const put = (rel, body) => { mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }); writeFileSync(path.join(repo, rel), body); };
+  const commit = (msg) => { g(["add", "-A"]); g(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", msg]); return g(["rev-parse", "HEAD"]).trim(); };
+  put("v5/src/components/app/cost-table.tsx", 'export const A = <span className="text-caution">0.93</span>;\n');
+  put("v5/src/lib/elsewhere.ts", 'export const outOfScope = "text-red-500";\n'); // outside the two dirs: not a hit
+  const clean = commit("tokens only");
+  const cleanHits = readStatusColorHits({ sha: clean, git: g });
+  assert.deepEqual(cleanHits, [], "control: status tokens only must have 0 hits");
+  assert.equal(statusColorCheck(cleanHits).ok, true);
+  for (const [cls, rel] of [["text-amber-700 dark:text-amber-400", "v5/src/components/app/cost-table.tsx"], ["text-red-600", "v5/src/app/app/jobs/[number]/cost-items/[code]/page.tsx"], ["text-green-700", "v5/src/components/x.tsx"], ["bg-amber-50", "v5/src/app/y.tsx"]]) {
+    put(rel, `export const B = <span className="${cls}">0.93</span>;\n`);
+    const bad = commit(`mutant ${cls}`);
+    const hits = readStatusColorHits({ sha: bad, git: g });
+    const c = statusColorCheck(hits);
+    assert.equal(c.ok, false, `mutant ${cls} in ${rel} must FAIL; got ${JSON.stringify(c)}`);
+    assert.ok(hits.some((h) => h.startsWith(`${rel}:`)), `hit names ${rel}; got ${JSON.stringify(hits)}`);
+    put(rel, 'export const B = <span className="text-caution">0.93</span>;\n');
+    commit(`revert ${cls}`);
+  }
+  assert.equal(statusColorCheck(null, "boom").ok, false, "a grep that did not run is a FAIL, not a pass");
+  rmSync(repo, { recursive: true, force: true });
+  console.log("passes: 5.0.4-c check 5 control (tokens only, a hit outside v5/src/{components,app} ignored); FAILS as expected: text-amber-, text-red-, text-green-, bg-amber- mutants; a grep that did not run fails");
+}
+
+// ---- 5.0.4-a checks 1, 5, 9 (main 4c9d3539) on /app next-step labels ----
+{
+  assert.deepEqual(NEXT_STEP_VERBS, ["Submit", "Report", "Approve", "Review", "Decide", "Open"]);
+  const step = (label, top = 200) => ({ label, href: "/app/jobs/25-031", visible: true, top, viewportH: 844 });
+  // Control: the label templates in rc/5.0.4 v5/src/server/next-steps.ts (a83dcb1c), filled with seed values.
+  const control = [
+    "Submit tomorrow's plan: Bridge Crew 2 on 25-031",
+    "Approve 1 daily report: Interchange Crew 1 on 24-118",
+    "Report today's quantities for Culvert Crew (24-077)",
+    "Approve CO-001 on 25-031: $60,000.00",
+    "Approve the estimate for Harbor (26-010)",
+    "Review the forecast on 07-300 (24-077): spending more than it earns",
+    "Open I-5 Culvert (24-077): $255K over cost",
+    "Decide CO-002 on 24-118: $1,250.50",
+  ];
+  const OK200 = { "/app/jobs/25-031": 200 };
+  for (const width of [320, 390, 1280]) {
+    const row = { role: "pm", width, path: "/app", nextSteps: control.map((l) => step(l)), nextStepCount: control.length, nextStepHrefStatus: OK200 };
+    assert.deepEqual(evaluateNextSteps(row), [], `control labels at ${width}`);
+  }
+  const one = (label, width = 390, extra = {}) => evaluateNextSteps({ role: "pm", width, path: "/app", nextSteps: [step(label)], nextStepCount: 1, nextStepHrefStatus: OK200, ...extra });
+  const mf = (name, f, re) => assert.ok(f.some((x) => re.test(x)), `${name} must FAIL with ${re}; got ${JSON.stringify(f)}`);
+  mf("a-5 verb outside the set", one("Check the Cedar plan on 25-031"), /check 5: .* starts with "Check"/);
+  mf("a-5 lower-case verb", one("submit tomorrow's plan: Bridge Crew 2 on 25-031"), /check 5: .* starts with "submit"/);
+  mf("a-5 at 320 too", one("Go to 25-031", 320), /check 5/);
+  mf("a-9 no job number", one("Submit tomorrow's plan: Bridge Crew 2"), /check 9: .* has no job number/);
+  mf("a-9 CO short money", one("Approve CO-001 on 25-031: $60K"), /check 9: .* has no exact amount/);
+  mf("a-9 CO no cents", one("Decide CO-001 on 25-031: $60,000", 1280), /check 9: .* has no exact amount/);
+  assert.deepEqual(one("Submit tomorrow's plan: Bridge Crew 2", 320), [], "a-9 is scoped to 390 and 1280 (spec sizes); check 5 still runs at 320");
+  mf("a-1 none above the fold", evaluateNextSteps({ role: "pm", width: 320, path: "/app", nextSteps: [step("Submit plan on 25-031", 900)], nextStepCount: 1 }), /check 1: 0 next-step above the fold/);
+  mf("a-1 no next steps", evaluateNextSteps({ role: "pm", width: 1280, path: "/app", nextSteps: [], nextStepCount: 0 }), /check 1: 0 next-step above the fold/);
+  // a-1 href clause (lead review of #84): every next-step href answers 200 in the crawl.
+  mf("a-1 href 404", one(control[0], 390, { nextStepHrefStatus: { "/app/jobs/25-031": 404 } }), /check 1: .* href \/app\/jobs\/25-031 answered 404 \(want 200\)/);
+  mf("a-1 href redirect", one(control[0], 390, { nextStepHrefStatus: { "/app/jobs/25-031": 307 } }), /answered 307/);
+  mf("a-1 href not requested", one(control[0], 390, { nextStepHrefStatus: undefined }), /check 1: .* href \/app\/jobs\/25-031 not requested/);
+  mf("a-1 next step without href", evaluateNextSteps({ role: "pm", width: 390, path: "/app", nextSteps: [{ ...step(control[0]), href: null }], nextStepCount: 1, nextStepHrefStatus: {} }), /check 1: .* has no href/);
+  mf("unread next steps", evaluateNextSteps({ role: "pm", width: 1280, path: "/app", nextSteps: [step(control[0])], nextStepCount: 40 }), /40 next-step elements, only 1 read/);
+  assert.deepEqual(evaluateNextSteps({ role: "pm", width: 390, path: "/app/jobs/25-031", nextSteps: [step("bad")] }), [], "only /app");
+  console.log("passes: 5.0.4-a checks 1/5/9 control (rc next-steps.ts label templates at 320/390/1280); FAILS as expected: verb outside the set, lower-case verb, no job number, CO short money, CO without cents, none above the fold, unread next steps");
+}
+
+// ---- 5.0.4 theme/size pass (main 4c9d3539 "Mobile and layout checks"): 320×568, 390×844, 1280×800 × light/dark ----
+{
+  assert.deepEqual(SPEC_504_SIZES, [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 1280, height: 800 }]);
+  assert.deepEqual(SPEC_504_THEMES, ["light", "dark"]);
+  assert.equal(THEME_COOKIE, "pcs_theme");
+  assert.deepEqual(contextFor(320, 568, "dark").viewport, { width: 320, height: 568 });
+  assert.equal(contextFor(320, 568, "dark").colorScheme, "dark");
+  assert.deepEqual(contextFor(1280, 800).viewport, { width: 1280, height: 800 });
+  assert.deepEqual(contextFor(390), { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }, "the main nav crawl context is unchanged");
+  assert.deepEqual(contextFor(1280), { viewport: { width: 1280, height: 900 } }, "the main nav crawl context is unchanged");
+  assert.equal(spec504LoadCount(["/app", "/status"]), 4 * 3 * 2);
+  const r = (theme, htmlTheme) => ({ role: "pm", width: 390, height: 844, path: "/app", theme, htmlTheme });
+  assert.deepEqual(themeFailures([r("dark", "dark"), r("light", "light"), { role: "pm", width: 390, path: "/app" }]), []);
+  assert.ok(/page rendered light, pass is dark/.test(themeFailures([r("dark", "light")])[0] ?? ""), "dark pass on a light page must FAIL");
+  assert.ok(/theme not recorded/.test(themeFailures([r("dark", undefined)])[0] ?? ""), "an unrecorded theme must FAIL");
+  const vsrc = readFileSync(path.join(here, "verify.mjs"), "utf8");
+  assert.match(vsrc, /if \(phoneChecks\) \{\n\s+await step\("5\.0\.4 crawl: 4 roles × 320×568\/390×844\/1280×800 × light\/dark"/, "the 5.0.4 pass runs when phone checks are on");
+  assert.match(vsrc, /failures\.length === 0 && rows\.length === want/, "the 5.0.4 pass needs every load and 0 failures");
+  console.log("passes: 5.0.4 theme/size pass constants, contexts (main nav crawl unchanged), load count; FAILS as expected: dark pass on a light page, unrecorded theme");
+}
+
+// ---- 5.0.4 axe evaluators (c-4, c-8, i-3, i-4) ----
+{
+  assert.deepEqual(C8_TAGS, ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]);
+  assert.deepEqual(AXE_PASSES["c-8"].sizes, [{ width: 1440, height: 900 }, { width: 390, height: 844 }]);
+  assert.deepEqual(AXE_PASSES["c-8"].pages, ["/app/jobs/24-077", "/app/jobs/26-010", "/app/jobs/24-077/cost-items/07-300"]);
+  assert.deepEqual(AXE_PASSES["i-3"].pages, ["/app/jobs/26-010"]);
+  assert.deepEqual(AXE_PASSES["i-4"].roles, ["pm", "executive", "superintendent"]);
+  assert.deepEqual(AXE_PASSES["i-4"].sizes, [{ width: 1440, height: 900 }]);
+  assert.deepEqual(AXE_PASSES["i-4"].pages, ["/app/jobs/24-077", "/app/jobs/24-118", "/app/jobs/25-031"]);
+  for (const n of ["Collapse 02 Earthwork", "Expand 03 Concrete"]) assert.ok(TOGGLE_NAME.test(n), n);
+  for (const n of ["Expand", "Collapse", "", "Expand 02", "collapse 02 Earthwork"]) assert.ok(!TOGGLE_NAME.test(n), `"${n}" must not pass`);
+  const ok = { role: "pm", width: 390, height: 844, theme: "dark", path: "/app/jobs/26-010", status: 200, htmlTheme: "dark", violations: [], toggles: ["Collapse 02 Earthwork"] };
+  assert.deepEqual(evaluateAxeRows([ok], { toggles: true }), []);
+  const mf = (name, rows, re, opts) => { const f = evaluateAxeRows(rows, opts); assert.ok(f.some((x) => re.test(x)), `${name} must FAIL with ${re}; got ${JSON.stringify(f)}`); };
+  mf("one violation", [{ ...ok, violations: [{ id: "color-contrast", impact: "serious", count: 1, targets: ["p"] }] }], /axe color-contrast \(serious\) × 1/);
+  mf("axe did not run", [{ ...ok, violations: undefined }], /axe did not run/);
+  mf("wrong theme", [{ ...ok, htmlTheme: "light" }], /page rendered light, pass is dark/);
+  mf("HTTP 500", [{ ...ok, status: 500 }], /HTTP 500/);
+  mf("load threw", [{ ...ok, error: "timeout" }], /timeout/);
+  mf("toggle named Expand", [{ ...ok, toggles: ["Expand"] }], /tree toggle name "Expand"/, { toggles: true });
+  mf("no toggles", [{ ...ok, toggles: [] }], /no visible cost-tree toggle/, { toggles: true });
+  const missing = loadAxeSource(mkdtempSync(path.join(os.tmpdir(), "pv-noaxe-")));
+  assert.ok(missing.error && /axe-core not loadable/.test(missing.error), "no axe-core is an error, not a skip");
+  const vsrc = readFileSync(path.join(here, "verify.mjs"), "utf8");
+  assert.match(vsrc, /const failures = axe\.error \? \[axe\.error\]/, "a missing axe-core FAILS the axe checks");
+  console.log("passes: 5.0.4 axe pass definitions match c-8/i-3/i-4 as written; FAILS as expected: a violation, axe not run, wrong theme, HTTP 500, a load error, an 'Expand' toggle, no toggles, axe-core missing");
+}
+
+// ---- 5.0.4-a check 7, 5.0.4-b checks 1, 6, 7 ----
+{
+  assert.equal(PURPOSE_MIN_CHARS, 10);
+  assert.equal(PURPOSE_MAX_CHARS, 90);
+  const purpose = (text, o = {}) => ({ text, len: text.length, scrollWidth: 280, clientWidth: 280, ellipsis: false, fontPx: 14, ...o });
+  const good = (width, o = {}) => ({ role: "foreman", width, path: "/app/jobs/24-077", titles: { h1Count: 1, h1Texts: ["I-5 Culvert"], purposeCount: 1, purpose: purpose("Plan field work, track cost against budget, and decide on changes for this job.") }, jobStripLabels: [{ text: "I-5 Culvert 24-077 Report due", scrollWidth: 200, clientWidth: 200 }], ...o });
+  for (const w of [320, 390, 768, 1280]) assert.deepEqual(evaluateTitlesAndLabels(good(w)), [], `control at ${w}`);
+  const mf = (name, row, re) => { const f = evaluateTitlesAndLabels(row); assert.ok(f.some((x) => re.test(x)), `${name} must FAIL with ${re}; got ${JSON.stringify(f)}`); };
+  const t = (o) => ({ ...good(320).titles, ...o });
+  mf("b-1 two h1", good(1280, { titles: t({ h1Count: 2, h1Texts: ["a", "b"] }) }), /check 1: 2 visible h1/);
+  mf("b-1 no h1", good(390, { titles: t({ h1Count: 0, h1Texts: [] }) }), /check 1: 0 visible h1/);
+  mf("b-1 empty h1", good(390, { titles: t({ h1Texts: [""] }) }), /check 1: the h1 is empty/);
+  mf("b-1 no purpose", good(320, { titles: t({ purposeCount: 0, purpose: null }) }), /check 1: 0 page-purpose/);
+  mf("b-1 purpose 9 chars", good(320, { titles: t({ purpose: purpose("Too short") }) }), /check 1: page-purpose is 9 characters/);
+  mf("b-1 purpose 91 chars", good(1280, { titles: t({ purpose: purpose("x".repeat(91)) }) }), /check 1: page-purpose is 91 characters/);
+  assert.deepEqual(evaluateTitlesAndLabels(good(1280, { titles: t({ purpose: purpose("x".repeat(90)) }) })), [], "90 chars passes");
+  assert.deepEqual(evaluateTitlesAndLabels(good(1280, { titles: t({ purpose: purpose("x".repeat(10)) }) })), [], "10 chars passes");
+  mf("b-6 purpose spills", good(320, { titles: t({ purpose: purpose("Plan field work and more", { scrollWidth: 300 }) }) }), /check 6: page-purpose scrollWidth 300 > clientWidth 280/);
+  mf("b-6 purpose ellipsis", good(320, { titles: t({ purpose: purpose("Plan field work and more", { ellipsis: true }) }) }), /check 6: .*ellipsis/);
+  mf("b-6 purpose 13px", good(320, { titles: t({ purpose: purpose("Plan field work and more", { fontPx: 13 }) }) }), /check 6: page-purpose font-size 13px < 14px/);
+  mf("b-7 label without number", good(320, { jobStripLabels: [{ text: "I-5 Culvert", scrollWidth: 100, clientWidth: 100 }] }), /check 7: job-strip-label "I-5 Culvert" has no job number/);
+  mf("b-7 label spills", good(320, { jobStripLabels: [{ text: "I-5 Culvert 24-077", scrollWidth: 140, clientWidth: 100 }] }), /check 7: .*scrollWidth 140 > clientWidth 100/);
+  const step = (o) => ({ label: "Submit tomorrow's plan: Bridge Crew 2 on 25-031", visible: true, w: 358, h: 48, ellipsis: false, scrollWidth: 300, clientWidth: 300, ...o });
+  const app = (o) => ({ role: "foreman", width: 390, path: "/app", nextSteps: [step(o)] });
+  assert.deepEqual(evaluateTitlesAndLabels(app({})), []);
+  mf("a-7 43px tall", app({ h: 43 }), /check 7: next-step .* 358×43 < 44×44/);
+  mf("a-7 ellipsis", app({ ellipsis: true }), /check 7: .*ellipsis/);
+  mf("a-7 label spills", app({ scrollWidth: 320 }), /check 7: .*scrollWidth 320 > clientWidth 300/);
+  console.log("passes: 5.0.4-a check 7 and 5.0.4-b checks 1/6/7 controls (incl. 10 and 90 chars); FAILS as expected: 2/0 h1, empty h1, no purpose, 9 and 91 chars, purpose spill/ellipsis/13px, label without job number, label spill, next step 43 px, ellipsis, spill");
+}
+
+// ---- 5.0.4-b checks 2 and 3: cost indexes per role ----
+{
+  const ix = (o = {}) => ({ metricIds: [], stripText: "I-5 Culvert 24-077 Report due · Cedar Creek 25-031 No plan today", stripPills: ["I-5 Culvert 24-077 Report due", "Cedar Creek 25-031 No plan today"], ...o });
+  const row = (role, p, text, o = {}, width = 390) => ({ role, width, path: p, text, indexes: ix(o) });
+  // controls
+  assert.deepEqual(evaluateCostIndexes(row("foreman", "/app/jobs/24-077", "Report today's quantities")), []);
+  assert.deepEqual(evaluateCostIndexes(row("foreman", "/changelog", "5.0.4 adds CPI and SPI labels")), [], "prose pages may say CPI/SPI");
+  assert.deepEqual(evaluateCostIndexes(row("superintendent", "/app/jobs/25-031", "Cost performance (CPI) 0.98 Schedule performance (SPI) 1.01", { metricIds: ["job-cpi", "job-spi"] })), []);
+  assert.deepEqual(evaluateCostIndexes(row("superintendent", "/roadmap", "CPI on the job page")), []);
+  assert.deepEqual(evaluateCostIndexes(row("pm", "/app", "At risk −$3.1M CPI 0.93", { metricIds: ["kpi-cpi"] })), [], "PM keeps CPI");
+  const mf = (name, r, re) => { const f = evaluateCostIndexes(r); assert.ok(f.some((x) => re.test(x)), `${name} must FAIL with ${re}; got ${JSON.stringify(f)}`); };
+  mf("b-2 foreman metric value", row("foreman", "/app", "x", { metricIds: ["job-cpi"] }), /check 2: foreman sees 1 cost index value/);
+  mf("b-2 foreman metric on prose page", row("foreman", "/status", "x", { metricIds: ["kpi-spi"] }), /check 2: foreman sees 1 cost index value/);
+  mf("b-2 foreman At risk", row("foreman", "/app", "24-077 At risk"), /check 2: foreman sees "At risk"/);
+  mf("b-2 foreman dollar delta (U+2212)", row("foreman", "/app/jobs/24-077", "variance −$3,100"), /check 2: foreman sees a dollar delta "−\$3"/);
+  mf("b-2 foreman dollar delta (hyphen)", row("foreman", "/changelog", "variance -$3,100"), /dollar delta "-\$3"/);
+  mf("b-2 foreman word CPI", row("foreman", "/app/assistant", "Your CPI is 0.93"), /check 2: foreman sees the word CPI/);
+  mf("b-2 foreman word SPI", row("foreman", "/app", "SPI 1.01"), /check 2: foreman sees the word SPI/);
+  mf("b-2 pill lacks name", row("foreman", "/app/jobs/24-077", "x", { stripPills: ["24-077 Report due"] }), /lacks "I-5 Culvert"/);
+  mf("b-2 pill no state", row("foreman", "/app/jobs/24-077", "x", { stripPills: ["I-5 Culvert 24-077"] }), /shows 0 of/);
+  mf("b-3 super metric inside JobStrip on a job page", row("superintendent", "/app/jobs/25-031", "Cost performance (CPI) 0.98", { metricIds: ["job-cpi", "job-spi", "strip-cpi"], stripMetricIds: ["strip-cpi"] }), /inside JobStrip \(strip-cpi\)/);
+  mf("b-2 pill two states", row("foreman", "/app/jobs/24-077", "x", { stripPills: ["I-5 Culvert 24-077 Report due Reported"] }), /shows 2 of/);
+  mf("b-2 no 24-077 pill", row("foreman", "/app/jobs/24-077", "x", { stripPills: [] }), /no 24-077 pill/);
+  mf("b-3 super CPI in strip on job page", row("superintendent", "/app/jobs/24-077", "x", { stripText: "I-5 Culvert 24-077 CPI 0.93" }), /check 3: superintendent sees CPI\/SPI in the job strip/);
+  mf("b-3 super CPI word on /app", row("superintendent", "/app", "CPI 0.93"), /check 3: superintendent sees the word CPI/);
+  mf("b-3 super metric on cost-item", row("superintendent", "/app/jobs/24-077/cost-items/07-300", "x", { metricIds: ["item-cpi"] }), /check 3: superintendent sees 1 cost index value/);
+  mf("b-3 super SPI on plan page", row("superintendent", "/app/jobs/25-031/plans/abc", "SPI 1.01"), /check 3: superintendent sees the word SPI/);
+  mf("b-3 super metric on prose page", row("superintendent", "/changelog", "x", { metricIds: ["kpi-cpi"] }), /on a prose page/);
+  mf("b-3 super 25-031 missing job-spi", row("superintendent", "/app/jobs/25-031", "x", { metricIds: ["job-cpi"] }), /job-spi 0 time\(s\) on 25-031/);
+  mf("b-3 super 25-031 job-cpi twice", row("superintendent", "/app/jobs/25-031", "x", { metricIds: ["job-cpi", "job-cpi", "job-spi"] }), /job-cpi 2 time\(s\)/);
+  console.log("passes: 5.0.4-b checks 2/3 controls (foreman prose page, superintendent 25-031 once each, PM keeps CPI); FAILS as expected: foreman metric/At risk/−$/-$/CPI/SPI, 24-077 pill name/state/missing, superintendent strip/word/metric on cost-item, plan, prose, 25-031 counts");
+}
+
+// ---- 5.0.4-e check 1: the 04-210 cost item page is in crawl504 (lead review of #84) ----
+{
+  const pages = ["/app", "/app/jobs/25-031"];
+  assert.equal(crawl504Want(pages), (4 * 3 * 2 + 2 * 2) * 2, "crawl504 want counts the 8 04-210 loads");
+  const full = [];
+  for (const theme of SPEC_504_THEMES) for (const role of E1_EXTRA.roles) for (const { width } of E1_EXTRA.sizes) full.push({ path: E1_EXTRA.path, role, width, theme });
+  assert.equal(full.length, 8);
+  assert.deepEqual(e1ExtraCoverageFailures(full), []);
+  const short = e1ExtraCoverageFailures(full.filter((r) => !(r.role === "executive" && r.width === 320 && r.theme === "dark")));
+  assert.deepEqual(short, ["5.0.4-e check 1: no dark executive@320 load of /app/jobs/25-031/cost-items/04-210"]);
+  assert.ok(E1_PATHS.includes(E1_EXTRA.path), "evaluateFigures applies e-1 to the 04-210 rows");
+  console.log("FAILS as expected: crawl504 missing the dark executive@320 04-210 load; passes: all 8 04-210 loads, want counts them");
 }

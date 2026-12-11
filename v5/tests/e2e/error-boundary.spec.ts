@@ -24,6 +24,7 @@ async function assertShellKept(page: Page, width: number) {
   await expect(page.getByRole("button", { name: "Try again" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Demo login" })).toBeVisible();
   await expect(page.getByTestId("user-menu")).toBeVisible();
+  // 5.0.4-b: the foreman keeps the job strip on the phone (plan-state pill).
   await expect(page.getByTestId("job-strip")).toBeVisible();
   // `signed-in-as` is `hidden sm:block` — open the menu on phone to prove identity chrome.
   if (width < 640) {

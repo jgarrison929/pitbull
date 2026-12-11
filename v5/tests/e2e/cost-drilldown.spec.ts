@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { confirmDialog } from "./confirm-dialog";
 import { CREW_LABOR_RATE_CENTS } from "@/lib/crew-rates";
 
 const roles = [
@@ -51,10 +52,23 @@ for (const role of roles) {
     expect(total).toBe(ac);
 
     await page.goto("/app/jobs/25-031/cost-items/05-120");
-    await expect(page.getByTestId("cost-item-empty-labor")).toHaveText(
-      "Labor posts here when a daily report for this cost item is approved",
+    const emptyLabor = page.getByTestId("cost-item-empty-labor");
+    await expect(emptyLabor).toContainText(
+      "superintendent approves a daily report",
     );
     await expect(page.getByText("No reports yet")).toHaveCount(0);
+    if (role === "foreman") {
+      await expect(
+        emptyLabor.getByRole("link", { name: "Report day's work" }),
+      ).toHaveAttribute("href", "/app/jobs/25-031");
+    } else if (role === "superintendent") {
+      await expect(
+        emptyLabor.getByRole("link", { name: "Open daily plans" }),
+      ).toHaveAttribute("href", "/app/jobs/25-031");
+    } else {
+      await expect(emptyLabor.getByRole("link")).toHaveCount(0);
+      await expect(emptyLabor.getByRole("button")).toHaveCount(0);
+    }
 
     await page.goto("/app/jobs/25-031/changes");
     await expect(page.getByTestId("job-changes-full")).toBeVisible();
@@ -166,7 +180,7 @@ test("after approve: totals = AC on drill page and job page; no approved-qty row
 
   await signIn(page, "superintendent");
   await page.goto("/app/jobs/25-031");
-  await page.getByTestId("approve-report").click();
+  await confirmDialog(page, page.getByTestId("approve-report"));
   await expect(page.getByTestId("plan-card")).toHaveAttribute(
     "data-status",
     "approved",
@@ -186,6 +200,26 @@ test("after approve: totals = AC on drill page and job page; no approved-qty row
   // total; for the leaf, open the cost item and compare to the same rollup.
   await page.goto("/app/jobs/25-031/cost-items/04-210");
 
+  // d-5: claimed headline stays put; +12 is the since-lock line.
+  await expect(page.getByTestId("cost-item-installed")).toHaveText("248 CY");
+  const sinceQty = page.getByTestId("cost-item-qty-since-lock");
+  await expect(sinceQty).toHaveText("+12 CY posted since Period 1 lock");
+  await expect(sinceQty).toHaveAttribute("data-qty-milli", "12000");
+  await expect(sinceQty).toHaveAttribute("data-figure", "secondary");
+
+  await signIn(page, "foreman");
+  await page.goto("/app/jobs/25-031/cost-items/04-210");
+  await expect(page.getByTestId("cost-item-installed")).toHaveText("248 CY");
+  await expect(page.getByTestId("cost-item-qty-since-lock")).toHaveText(
+    "+12 CY posted since Period 1 lock",
+  );
+  await expect(page.getByTestId("cost-item-qty-since-lock")).toHaveAttribute(
+    "data-qty-milli",
+    "12000",
+  );
+
+  await signIn(page, "superintendent");
+  await page.goto("/app/jobs/25-031/cost-items/04-210");
   await expect(page.getByText("approved-qty")).toHaveCount(0);
 
   const ac = await page
@@ -207,9 +241,13 @@ test("after approve: totals = AC on drill page and job page; no approved-qty row
   );
   expect(since).toBeGreaterThan(0);
 
-  const laborLink = page.getByTestId("cost-entry-plan-link").first();
-  await expect(laborLink).toBeVisible();
-  await expect(laborLink).toHaveAttribute(
+  // Phone cards + desktop table both carry the testid; Part C filters by
+  // client rects — e2e must assert the visible link (5.0.4-e).
+  const laborLink = page.locator(
+    '[data-testid="cost-entry-plan-link"]:visible',
+  );
+  await expect(laborLink.first()).toBeVisible();
+  await expect(laborLink.first()).toHaveAttribute(
     "href",
     `/app/jobs/25-031/plans/${planId}`,
   );
@@ -239,10 +277,12 @@ test("after approve: totals = AC on drill page and job page; no approved-qty row
   expect(sinceBeforeLock).toBeGreaterThan(0);
   await signIn(page, "pm");
   await page.goto("/app/jobs/25-031");
-  await page.getByTestId("lock-claim").click();
+  await confirmDialog(page, page.getByTestId("lock-claim"));
   await expect(page.getByTestId("lock-claim")).toContainText("Period 3");
   await page.goto("/app/jobs/25-031/cost-items/04-210");
   await expect(page.getByTestId("cost-item-since-lock")).toHaveCount(0);
+  await expect(page.getByTestId("cost-item-qty-since-lock")).toHaveCount(0);
+  await expect(page.getByTestId("cost-item-installed")).toHaveText("260 CY");
   const acAfter = await page
     .getByTestId("cost-item-ac")
     .locator("[data-cents]")
@@ -279,7 +319,7 @@ test("lock-day plan stays pending until the next lock (24-077)", async ({
 
   await signIn(page, "superintendent");
   await page.goto("/app/jobs/24-077");
-  await page.getByTestId("approve-report").click();
+  await confirmDialog(page, page.getByTestId("approve-report"));
   await expect(page.getByTestId("plan-card")).toHaveAttribute(
     "data-status",
     "approved",

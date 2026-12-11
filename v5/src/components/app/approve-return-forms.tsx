@@ -2,6 +2,9 @@
 
 import { useActionState } from "react";
 import { runActionState, type ActionState } from "@/app/app/assistant/actions";
+import { usePlanScope } from "@/components/app/plan-scope";
+import { ConfirmForm } from "@/components/form/confirm-form";
+import { approveReportCopy, returnReportCopy } from "@/lib/confirm-copy";
 
 /** Superintendent approve — posts pending hours/qty once, dated by plan date. */
 export function ApproveReportForm({
@@ -11,30 +14,46 @@ export function ApproveReportForm({
   jobNumber: string;
   planId: string;
 }) {
-  const [state, action, pending] = useActionState<ActionState, FormData>(
+  const [state, action] = useActionState<ActionState, FormData>(
     runActionState,
     {},
   );
+  const scope = usePlanScope();
+  const copy = approveReportCopy({
+    jobNumber,
+    crew: scope?.crew ?? null,
+    planDate: scope?.planDate ?? null,
+  });
   return (
-    <form action={action} className="flex flex-col gap-1" data-testid="approve-form">
+    <ConfirmForm
+      action={action}
+      className="flex w-full flex-col gap-2"
+      testId="approve-form"
+      triggerLabel="Approve report"
+      pendingLabel="Approving…"
+      triggerClassName="tap-target w-full rounded-md bg-brand px-3 py-2 text-body font-medium text-brand-foreground disabled:opacity-60 sm:w-auto"
+      triggerTestId="approve-report"
+      title={copy.title}
+      description={copy.description}
+      confirmLabel={copy.confirmLabel}
+      destructive={copy.destructive}
+      footer={
+        state.summary ? (
+          <p
+            className="text-label text-muted-foreground"
+            data-testid="approve-summary"
+            data-text="label"
+          >
+            {state.summary}
+          </p>
+        ) : null
+      }
+    >
       <input type="hidden" name="action" value="dailyPlan.approve" />
       <input type="hidden" name="job" value={jobNumber} />
       <input type="hidden" name="planId" value={planId} />
       <input type="hidden" name="label" value="Approve daily report" />
-      <button
-        type="submit"
-        disabled={pending}
-        className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-60"
-        data-testid="approve-report"
-      >
-        {pending ? "Approving…" : "Approve report"}
-      </button>
-      {state.summary ? (
-        <p className="text-xs text-muted-foreground" data-testid="approve-summary">
-          {state.summary}
-        </p>
-      ) : null}
-    </form>
+    </ConfirmForm>
   );
 }
 
@@ -46,17 +65,47 @@ export function ReturnReportForm({
   jobNumber: string;
   planId: string;
 }) {
-  const [state, action, pending] = useActionState<ActionState, FormData>(
+  const [state, action] = useActionState<ActionState, FormData>(
     runActionState,
     {},
   );
+  const scope = usePlanScope();
+  const copy = returnReportCopy({
+    jobNumber,
+    crew: scope?.crew ?? null,
+    planDate: scope?.planDate ?? null,
+  });
   return (
-    <form action={action} className="flex flex-col gap-2" data-testid="return-form">
+    <ConfirmForm
+      action={action}
+      className="flex w-full flex-col gap-2"
+      testId="return-form"
+      triggerLabel="Return to foreman"
+      pendingLabel="Returning…"
+      triggerClassName="tap-target w-full rounded-md border px-3 py-2 text-body font-medium disabled:opacity-60 sm:w-auto"
+      triggerTestId="return-report"
+      title={copy.title}
+      description={copy.description}
+      confirmLabel={copy.confirmLabel}
+      destructive={copy.destructive}
+      footer={
+        state.summary ? (
+          <p
+            className="text-label text-muted-foreground"
+            data-testid="return-summary"
+            data-text="label"
+          >
+            {state.summary}
+          </p>
+        ) : null
+      }
+    >
       <input type="hidden" name="action" value="dailyPlan.return" />
       <input type="hidden" name="job" value={jobNumber} />
       <input type="hidden" name="planId" value={planId} />
       <input type="hidden" name="label" value="Return daily report" />
-      <label className="flex flex-col gap-0.5 text-xs">
+      {/* Required reason stays outside any collapsed region (5.0.4-d). */}
+      <label className="flex flex-col gap-1 text-label font-medium">
         Return reason
         <input
           name="reason"
@@ -64,23 +113,10 @@ export function ReturnReportForm({
           required
           maxLength={500}
           placeholder="Why is this going back?"
-          className="rounded-md border bg-background px-2 py-1 text-sm"
+          className="tap-target rounded-md border bg-background px-3 py-2 text-body"
           data-testid="return-reason"
         />
       </label>
-      <button
-        type="submit"
-        disabled={pending}
-        className="rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-60"
-        data-testid="return-report"
-      >
-        {pending ? "Returning…" : "Return to foreman"}
-      </button>
-      {state.summary ? (
-        <p className="text-xs text-muted-foreground" data-testid="return-summary">
-          {state.summary}
-        </p>
-      ) : null}
-    </form>
+    </ConfirmForm>
   );
 }

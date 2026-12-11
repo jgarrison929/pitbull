@@ -7,13 +7,16 @@
 // (last green commit, red main HEAD) — see SKILL.md.
 // Usage: node .cursor/skills/verify-v5/verify.mjs [--url URL] [--commit SHA] [--wait SECONDS] [--shots DIR]
 //        [--main-ci auto|on|off] [--max-green-age-hours 24] [--page-budget-ms 1500] [--self-check]
-//        [--rc SHA] [--rc-version 5.0.4] [--phone-checks]
+//        [--rc SHA] [--rc-version 5.0.4] [--phone-checks] [--target staging|production]
+// A non-localhost --url (including the staging default) is refused unless --target staging|production or
+// PV_VERIFY_TARGET names the target explicitly (target-guard.mjs).
 // Writes evidence to .cursor/skills/verify-v5/evidence/<timestamp>/ and exits 1 on any failed check.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { realpathSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   bannedHits,
@@ -28,11 +31,21 @@ import {
   resolveTarget,
   PAGE_BUDGET_MS,
   runStep,
+  notExecutedChecks,
+  bannedStringsCheck,
+  targetLabel,
   shaMatches,
   slowestRow,
 } from "./checks.mjs";
-import { crawl, CRAWL_ROLES, CRAWL_WIDTHS, expectedNavLoads, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
-import { DRILL_ROLE_ACCESS, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillLoadPlan, expectedDrillLoads, loadSeedCrawlTargets, PART_C_CHECK_4, partCFailures, seedChildEnv } from "./drill.mjs";
+import { evaluateSpeedRows, SPEED_PASSES, speedPass } from "./speed.mjs";
+import { evaluateConfirm504, runConfirm504 } from "./confirm504.mjs";
+import { evaluateField504, runField504 } from "./field504.mjs";
+import { E6_NAME, evaluateE6, runE6 } from "./e6.mjs";
+import { evaluateJourney504, runJourneys504 } from "./journey504.mjs";
+import { demoPathPass, evaluateDemoPath, doneStatePass, evaluateDoneState, evaluatePassRows, pagePass, PASSES as SPEC504_PASSES } from "./spec504.mjs";
+import { AXE_PASSES, AXE_THEMES, axePass, C4_OPTIONS, evaluateAxeRows, loadAxeSource } from "./axe.mjs";
+import { crawl, navCrawlPages, CRAWL_ROLES, SPEC_504_SIZES, SPEC_504_THEMES, spec504LoadCount, crawl504Want, E1_EXTRA, e1ExtraCoverageFailures, themeFailures, CRAWL_WIDTHS, expectedNavLoads, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
+import { DRILL_ROLE_ACCESS, drillItemList, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillLoadPlan, expectedDrillLoads, loadSeedCrawlTargets, PART_C_CHECK_4, partCFailures, seedChildEnv } from "./drill.mjs";
 import { resolveDefaultCommit } from "./default-commit.mjs";
 import { readMainCi, readRelease, resolvePrefix } from "./main-ci.mjs";
 import { runM2, runM4M5 } from "./numbers.mjs";
@@ -44,6 +57,7 @@ import {
   attributeChecks,
   browserFailureCheck,
   buildRcChecks,
+  SPEC504_EXECUTED_ITEMS,
   deployedForMainRule,
   evaluateAppliedJournal,
   evaluateRcHead,
@@ -53,6 +67,22 @@ import {
   resolveRcMode,
 } from "./rc.mjs";
 
+import { REMOTE_REFUSED_EXIT, remoteTargetGate } from "./target-guard.mjs";
+
+// CLI only. Importing this file (or `node --check`) runs nothing: no network, no browser, no process handlers.
+// The whole run is main(), called only when this file is the entrypoint. The body below is not re-indented so the
+// diff stays reviewable.
+const selfPath = fileURLToPath(import.meta.url);
+const isEntrypoint = (() => {
+  try {
+    return Boolean(process.argv[1]) && realpathSync(path.resolve(process.argv[1])) === realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+})();
+if (isEntrypoint) await main();
+
+async function main() {
 // Any crash prints one redacted line: never a DATABASE_URL, password or VERIFY_TOKEN from an error message.
 for (const ev of ["uncaughtException", "unhandledRejection"]) {
   process.on(ev, (error) => {
@@ -87,6 +117,14 @@ const { values: args } = parseArgs({
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
 const baseUrl = args.url.replace(/\/$/, "");
+// Remote gate, before anything else can touch the network: a non-localhost URL needs --target staging|production
+// (or PV_VERIFY_TARGET). See target-guard.mjs.
+const gate = remoteTargetGate({ url: baseUrl, flag: args.target, env: process.env, selfCheck: args["self-check"] });
+if (!gate.ok) {
+  console.error(gate.error);
+  process.exit(REMOTE_REFUSED_EXIT);
+}
+args.target = gate.flag;
 const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(baseUrl);
 if (!["auto", "on", "off"].includes(args["main-ci"])) {
   console.error(`--main-ci must be auto, on or off (got ${args["main-ci"]})`);
@@ -107,11 +145,8 @@ if (rcError) {
   process.exit(1);
 }
 if (!args["self-check"]) {
-  console.log(
-    rc
-      ? `target ${target} (RC ${rc.branch} head ${rc.sha})`
-      : `target ${target} (${production ? "expects the newest v5 release tag" : "expects the last green main commit"})`,
-  );
+  // S12: a loopback run says so and names its URL (it used to print "target staging" for localhost).
+  console.log(targetLabel({ baseUrl, isLocal, target, production, rc }));
 }
 const mainCiOn = production || args["main-ci"] === "on" || (args["main-ci"] === "auto" && !isLocal && !args["self-check"]);
 
@@ -257,19 +292,34 @@ const expectedJobCount = seedJobNumbers.length;
 const PHONE_W = 390;
 const PHONE_H = 844;
 const PHONE_ROLES = ["pm", "foreman", "executive", "superintendent"];
+/** S2: every check the nav crawl step records. */
+const NAV_CRAWL_CHECKS = [
+  "nav crawl: 4 roles × pages × 320/390/768/1280",
+  "nav crawl includes /schedule",
+  "nav crawl includes /roadmap",
+  "nav crawl discovers every seeded cost-item drill-down",
+  "nav crawl loads every seeded cost-item drill-down",
+  `${PART_C_CHECK_4}: one cost item page + one plan page per active job, 4 roles × 4 viewports`,
+];
+
 /** Visible-text banned hits across crawled pages (label: "matched"). */
 const bannedHitList = [];
+/** S3: every page label scanBannedVisible actually read, so the banned check names its coverage. */
+const bannedScanned = [];
+/** S3: the nav-crawl rows, null until the nav crawl returns them. */
+let navRowsForBanned = null;
 
 /** Scan document.body.innerText only — ignores HTML attributes like input placeholder=. */
 async function scanBannedVisible(page, label) {
   const visible = await page.evaluate(() => document.body?.innerText ?? "");
+  bannedScanned.push(label);
   for (const h of bannedHits(visible)) bannedHitList.push(`${label}: "${h.match}" (${h.id})`);
 }
 
 /** RC handover reads these after the browser run. Unset on a per-PR run. */
 let statusCommitShown = null;
 let migrationsLabel = null;
-const rcSignals = { crawlRan: false, crawlFailures: [] };
+const rcSignals = { crawlRan: false, crawlFailures: [], executed504: false };
 
 let browser;
 try {
@@ -393,11 +443,14 @@ try {
   await browser?.close();
 }
 
-check(
-  "no banned visible strings on crawled pages",
-  bannedHitList.length === 0,
-  bannedHitList.length === 0 ? "clean" : bannedHitList.slice(0, 8).join("; "),
-);
+// S2: the checks recorded only inside the nav crawl step. If the step died (or never ran), each one is a FAIL marked
+// NOT EXECUTED instead of vanishing from the results.
+checks.push(...notExecutedChecks(checks, NAV_CRAWL_CHECKS, rcSignals.crawlRan ? "nav crawl step ended before recording it" : "the nav crawl did not finish, so this check produced no evidence"));
+{
+  // S3: names exactly what was scanned; the nav-crawl rows are scanned here too, and nothing unscanned is "clean".
+  const b = bannedStringsCheck({ scanned: bannedScanned, hits: bannedHitList, navRows: navRowsForBanned });
+  check(b.name, b.ok, b.detail);
+}
 
 /**
  * 4 roles × every page (incl. /roadmap) × 320/390/768/1280, plus /roadmap × 375/1440. Fails on 4xx/5xx,
@@ -428,6 +481,7 @@ async function navCrawl(browser) {
     const rows = [];
     for (const [i, pass] of plan.entries()) rows.push(...(await crawl(browser, base, { pages: pass.pages, widths: pass.widths, shotDir: crawlShots, drill: i === 0 ? drill : undefined, schedule, phoneChecks, evidence: { dir: failureDir, budgetMs, secrets: SECRETS } })));
     const failures = rows.filter((r) => !r.scheduleDenial).flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks }));
+    navRowsForBanned = rows;
     rcSignals.crawlRan = true;
     rcSignals.crawlFailures = failures;
     const slow = slowestRow(rows);
@@ -506,6 +560,109 @@ async function navCrawl(browser) {
         (partC.length ? ` — ${partC.slice(0, 6).join("; ")}` : ""),
     );
   });
+  // 5.0.4 "Mobile and layout checks (all slices)" (main 4c9d3539): the spec viewports 320×568, 390×844 and
+  // 1280×800, in light and dark. Runs only with the 5.0.4 phone checks on (rc ≥ 5.0.4 or --phone-checks).
+  if (phoneChecks) {
+    await step("5.0.4 crawl: 4 roles × 320×568/390×844/1280×800 × light/dark", async () => {
+      const heights = Object.fromEntries(SPEC_504_SIZES.map((s) => [s.width, s.height]));
+      const rows = [];
+      for (const theme of SPEC_504_THEMES) {
+        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS } })));
+        // 5.0.4-e check 1: the 04-210 cost item page, PM and executive, 320×568 and 390×844.
+        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS } })));
+      }
+      const failures = [...themeFailures(rows), ...e1ExtraCoverageFailures(rows), ...rows.flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks: true }).map((f) => `${r.theme}: ${f}`))];
+      rcSignals.crawlFailures = [...(rcSignals.crawlFailures ?? []), ...failures];
+      const want = crawl504Want(pages);
+      writeFileSync(path.join(outDir, "crawl504.json"), safeJson({ sizes: SPEC_504_SIZES, themes: SPEC_504_THEMES, pages, failures, rows: rows.map((r) => ({ ...r, text: undefined, textChars: r.text.length })) }, SECRETS));
+      check(
+        "5.0.4 crawl: 4 roles × 320×568/390×844/1280×800 × light/dark",
+        failures.length === 0 && rows.length === want,
+        `${rows.length}/${want} loads, ${failures.length} failures` + (failures.length ? ` — ${failures.slice(0, 8).join("; ")}` : ""),
+      );
+    });
+    // 5.0.4-c checks 4 and 8, 5.0.4-i checks 3 and 4 (axe).
+    const axe = loadAxeSource(repo);
+    const axeRuns = [
+      { key: "c-4", name: "5.0.4-c check 4: axe color-contrast 0 on every nav-crawl page, 320×568/390×844/1280×800, light and dark", roles: CRAWL_ROLES, sizes: SPEC_504_SIZES, pages, options: C4_OPTIONS },
+      ...Object.entries(AXE_PASSES).map(([key, p]) => ({ key, ...p })),
+    ];
+    for (const run of axeRuns) {
+      await step(run.name, async () => {
+        const rows = axe.error ? [] : await axePass(browser, base, { ...run, themes: AXE_THEMES, source: axe.source });
+        const failures = axe.error ? [axe.error] : evaluateAxeRows(rows, { toggles: Boolean(run.toggles) });
+        const want = run.roles.length * run.sizes.length * run.pages.length * AXE_THEMES.length;
+        writeFileSync(path.join(outDir, `axe-${run.key}.json`), safeJson({ name: run.name, axeVersion: axe.version ?? null, options: run.options, failures, rows }, SECRETS));
+        check(run.name, failures.length === 0 && rows.length === want, `axe-core ${axe.version ?? "missing"}; ${rows.length}/${want} loads, ${failures.length} failures` + (failures.length ? ` — ${failures.slice(0, 8).join("; ")}` : ""));
+      });
+    }
+    // The spec504.mjs page passes: 5.0.4-a, b, c, d, e, f page checks and 5.0.4-i checks 1, 2, 5, 6.
+    for (const [key, def] of Object.entries(SPEC504_PASSES)) {
+      const pass = { ...def, pages: def.pages ?? pages.filter((p) => p === "/app" || p.startsWith("/app/")) };
+      await step(pass.name, async () => {
+        const rows = await pagePass(browser, base, pass);
+        const failures = evaluatePassRows(pass, rows);
+        const want = pass.roles.length * pass.sizes.length * pass.themes.length * pass.pages.length;
+        writeFileSync(path.join(outDir, `spec504-${key}.json`), safeJson({ name: pass.name, failures, rows }, SECRETS));
+        check(pass.name, failures.length === 0 && rows.length === want, `${rows.length}/${want} loads, ${failures.length} failures` + (failures.length ? ` — ${failures.slice(0, 8).join("; ")}` : ""));
+      });
+    }
+    for (const [key, pass] of Object.entries(SPEED_PASSES)) {
+      await step(pass.name, async () => {
+        const rows = await speedPass(browser, base, pass);
+        const failures = evaluateSpeedRows(pass, rows);
+        const want = pass.roles.length * pass.sizes.length * pass.themes.length * pass.pages.length;
+        writeFileSync(path.join(outDir, `${key}.json`), safeJson({ name: pass.name, failures, rows }, SECRETS));
+        check(pass.name, failures.length === 0 && rows.length === want, `${rows.length}/${want} page sets × 5 runs, ${failures.length} failures` + (failures.length ? ` — ${failures.slice(0, 8).join("; ")}` : ""));
+      });
+    }
+    const G12 = "5.0.4-g checks 1 and 2: demo path links (allowed set, 200, no 4xx/5xx) and Dismiss persists until Reset demo";
+    await step(G12, async () => {
+      const allowed = new Set([...navCrawlPages(seedJobNumbers), ...drillItemList(seedDrill).map((x) => x.path), "/login"]);
+      const d = await demoPathPass(browser, base, allowed);
+      const failures = evaluateDemoPath(d);
+      writeFileSync(path.join(outDir, "spec504-g.json"), safeJson({ name: G12, failures, allowed: [...allowed], d }, SECRETS));
+      check(G12, failures.length === 0, failures.length ? failures.slice(0, 8).join("; ") : `${d.links.length} links OK; dismiss ${JSON.stringify(d.dismiss)}`);
+    });
+    const A4 = "5.0.4-a check 4: foreman done state after both foreman journeys (390×844, one sandbox)";
+    await step(A4, async () => {
+      const d = await doneStatePass(browser, base);
+      const failures = evaluateDoneState(d);
+      writeFileSync(path.join(outDir, "spec504-a-4.json"), safeJson({ name: A4, failures, d }, SECRETS));
+      check(A4, failures.length === 0, failures.length ? failures.join("; ") : `foreman 0 next steps; done "${String(d.foreman?.done ?? "").slice(0, 80)}"; superintendent submit item gone`);
+    });
+    const JR = "5.0.4 first-task journeys: 8 journeys at 390×844 and 1280×800 (tap limit, 1 tap from /app, 0 px scroll to action, 0 4xx/5xx, no dead end, done state)";
+    await step(JR, async () => {
+      const rows = await runJourneys504(browser, base);
+      const failures = rows.flatMap(evaluateJourney504);
+      writeFileSync(path.join(outDir, "spec504-journeys.json"), safeJson({ name: JR, failures, rows }, SECRETS));
+      check(JR, failures.length === 0 && rows.length === 16, `${rows.length}/16 journey runs, ${failures.length} failures` + (failures.length ? ` — ${failures.slice(0, 8).join("; ")}` : ""));
+    });
+    // 5.0.4-h checks 1 to 7 and the #65 regression guard (check 8 is the M2 drive in numberChecks).
+    const H = "5.0.4-h checks 1-7 and the #65 guard: Lock Period / Approve estimate confirm (PM and executive, 390×844 and 1280×800, light and dark)";
+    await step(H, async () => {
+      const o = await runConfirm504(browser, base);
+      const byCheck = evaluateConfirm504(o);
+      writeFileSync(path.join(outDir, "spec504-h.json"), safeJson({ name: H, byCheck, o }, SECRETS));
+      for (const [k, failures] of Object.entries(byCheck)) check(`5.0.4-h ${k}`, failures.length === 0, failures.length ? failures.slice(0, 8).join("; ") : "OK");
+    });
+    // 5.0.4-d checks 3, 4, 5 (field intel checks 2, 10, 3 and 11) and 5.0.4-g check 3, driven at 390×844.
+    const FD = "5.0.4-d checks 3-5 and 5.0.4-g check 3: issue → foreman sees, offline replay, live G/L and posted quantity, demo-path state";
+    await step(FD, async () => {
+      const o = await runField504(browser, base);
+      const byCheck = evaluateField504(o);
+      writeFileSync(path.join(outDir, "spec504-field.json"), safeJson({ name: FD, byCheck, o }, SECRETS));
+      for (const [k, failures] of Object.entries(byCheck)) check(k, failures.length === 0, failures.length ? failures.slice(0, 8).join("; ") : "OK");
+    });
+    // 5.0.4-e check 6 (spec #89, 9497f7e9): AC stays at the cutoff after the superintendent approves the 24-118 report.
+    await step(E6_NAME, async () => {
+      const o = await runE6(browser, base);
+      const failures = evaluateE6(o);
+      writeFileSync(path.join(outDir, "spec504-e6.json"), safeJson({ name: E6_NAME, failures, o }, SECRETS));
+      check(E6_NAME, failures.length === 0, failures.length ? failures.slice(0, 8).join("; ") : `since-lock +${o.after?.pm?.since?.cents}¢ = approved cost; AC, CPI, EAC unchanged; foreman sees no line`);
+    });
+    rcSignals.executed504 = true; // every 5.0.4 step above ran (each reports its own PASS/FAIL)
+  }
 }
 
 /** M2 / M4 / M5 numbers, read from the job page the user sees. */
@@ -861,6 +1018,7 @@ if (rc) {
     crawlFailures: rcSignals.crawlFailures,
     migrationsLabel,
     healthOk,
+    executedItems: rcSignals.executed504 ? SPEC504_EXECUTED_ITEMS : [],
   }));
   const merges = history?.merges ?? [];
   const attributed = attributeChecks(checks, merges);
@@ -943,3 +1101,4 @@ console.log(`evidence: ${path.relative(repo, outDir)}`);
 if (existsSync(failureDir)) console.log(`failure evidence: ${path.relative(repo, failureDir)} (${readdirSync(failureDir).filter((f) => f.endsWith(".json")).length} captures)`);
 if (shotDir !== outDir) console.log(`screenshots: ${shotDir}`);
 process.exit(verified ? 0 : 1);
+}

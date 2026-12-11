@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { confirmDialog } from "./confirm-dialog";
 import { SEED_ACTIVE_JOB_COUNT } from "../../src/seed";
 
 /** Seeded Cedar working plan (tomorrow under V5_SEED_NOW=2026-10-20). */
@@ -60,9 +61,14 @@ test("draft 26-010 job page: dashes in cost table, no Lock claim", async ({
 
 test("job strip labels draft as Estimate draft", async ({ page }) => {
   await signIn(page, "pm");
-  // Harbor may sit off-screen in the strip; scroll it into view.
-  const strip = page.getByTestId("strip-estimate-draft").first();
-  await strip.scrollIntoViewIfNeeded();
+  // strip-estimate-draft lives on job-strip (Harbor draft) — not the job-page
+  // empty-EV section. Wait for the strip to settle; avoid scrollIntoViewIfNeeded
+  // on a stale node while shell RSC remounts (detach flake).
+  await expect(page.getByTestId("job-strip")).toBeVisible();
+  const strip = page
+    .getByTestId("strip-estimate-draft")
+    .filter({ visible: true })
+    .first();
   await expect(strip).toHaveText("Estimate draft");
 });
 
@@ -98,7 +104,7 @@ test("mixed-unit approve lists CY, DAY, and LB separately", async ({
 
   await signIn(page, "superintendent");
   await page.goto("/app/jobs/25-031");
-  await workingPlan(page).getByTestId("approve-report").click();
+  await confirmDialog(page, workingPlan(page).getByTestId("approve-report"));
   await expect(workingPlan(page)).toHaveAttribute("data-status", "approved");
   const run = page
     .getByTestId("assistant-rail")
