@@ -158,6 +158,38 @@ test("each category deep link shows only that category and matches its total", a
   await expect(visibleRows(page, "02-100")).toBeVisible();
 });
 
+test("foreman category banner never says CPI; executive keeps the CPI sentence", async ({
+  page,
+}) => {
+  // 5.0.4-b check 2: the foreman has no CPI column. Word match is case-sensitive.
+  const foremanSentence =
+    "Earned and actual are for the whole cost code, not this category.";
+  const executiveSentence =
+    "Earned, actual, and CPI are the whole cost code, not this category.";
+  const categories = ["labor", "material", "equipment", "sub", "junk"] as const;
+
+  await signIn(page, "foreman");
+  for (const category of categories) {
+    await page.goto(`/app/jobs/${JOB}?category=${category}`);
+    const banner = page.getByTestId("cost-category-filter");
+    const text = (await banner.count()) > 0 ? await banner.innerText() : "";
+    expect(text, `foreman ?category=${category}`).not.toMatch(/\bCPI\b/);
+    if (category === "junk") {
+      await expect(banner).toHaveCount(0);
+    } else {
+      await expect(banner).toBeVisible();
+      await expect(banner).toContainText(foremanSentence);
+    }
+  }
+
+  await signIn(page, "executive");
+  await page.goto(`/app/jobs/${JOB}?category=labor`);
+  const executiveBanner = page.getByTestId("cost-category-filter");
+  await expect(executiveBanner).toBeVisible();
+  await expect(executiveBanner).toContainText(executiveSentence);
+  expect(await executiveBanner.innerText()).toMatch(/\bCPI\b/);
+});
+
 test("equipment filter on a phone survives in the URL and does not scroll sideways", async ({
   browser,
 }) => {

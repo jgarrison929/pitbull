@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   atRiskSummaryLine,
   atRiskSummaryParts,
+  categoryFilterScopeSentence,
   todayPlanLabel,
+  wholeCostCodeColumnLabels,
 } from "./role-fit";
 
 describe("todayPlanLabel", () => {
@@ -77,5 +79,27 @@ describe("atRiskSummaryLine", () => {
         scheduleVarianceCents: 0,
       }),
     ).toBeNull();
+  });
+});
+
+describe("categoryFilterScopeSentence", () => {
+  it("names Earned, Actual, and CPI when the cost-tree index column is on", () => {
+    expect(wholeCostCodeColumnLabels(true)).toEqual([
+      "Earned",
+      "Actual",
+      "CPI",
+    ]);
+    expect(categoryFilterScopeSentence(true)).toBe(
+      "Earned, actual, and CPI are the whole cost code, not this category.",
+    );
+  });
+
+  it("names only Earned and Actual when the index column is off", () => {
+    expect(wholeCostCodeColumnLabels(false)).toEqual(["Earned", "Actual"]);
+    const sentence = categoryFilterScopeSentence(false);
+    expect(sentence).toBe(
+      "Earned and actual are for the whole cost code, not this category.",
+    );
+    expect(sentence).not.toMatch(/\bCPI\b/);
   });
 });

@@ -19,10 +19,11 @@ import {
   usdCents,
   usdShort,
 } from "@/lib/ev";
+import { categoryFilterScopeSentence } from "@/lib/role-fit";
+import { varianceStatus } from "@/lib/status";
 import { cn } from "@/lib/utils";
 import { Figure, Money, Progress, StatusIndex } from "./format";
 import { DerivationText, TreeToggleIcon } from "./ui-glyphs";
-import { varianceStatus } from "@/lib/status";
 
 export type WbsNode = {
   id: string;
@@ -317,8 +318,8 @@ export function CostTable({
               <Money cents={categoryTotal} exact />
             </span>
             {" current estimate. The category line shows "}
-            {usdShort(categoryTotal)}. Earned, actual, and CPI are the whole
-            cost code, not this category.
+            {usdShort(categoryTotal)}.{" "}
+            {categoryFilterScopeSentence(showCostIndexes)}
           </p>
           <a
             href={clearHref}
@@ -610,6 +611,7 @@ function VirtualTreeDesktop({
         >
           {category ? COST_CATEGORY_LABEL[category] : VALUE_SETS[valueSet].label}
         </div>
+        {/* Whole-code columns. categoryFilterScopeSentence lists these. */}
         <div className="min-w-[9rem] whitespace-nowrap text-right">Earned</div>
         <div className="min-w-[9rem] whitespace-nowrap text-right">Actual</div>
         {showCostIndexes ? (
