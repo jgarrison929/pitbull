@@ -64,16 +64,18 @@ describe("getDeployStatus ci-gate traffic", () => {
     const full = "0123456789abcdef0123456789abcdef01234567";
     const observedAt = new Date(Date.now() - 2_000);
     const fetchFn = vi.fn(async () => new Response("down", { status: 503 }));
+    const writes: StoredWrite[] = [];
     const status = await getDeployStatus(
       { RAILWAY_GIT_COMMIT_SHA: full },
       fetchFn,
-      mockStoredDb({ value: `${full} pass`, updatedAt: observedAt }),
+      mockStoredDb({ value: `${full} pass`, updatedAt: observedAt }, writes),
     );
     expect(status.ciGate).toBe("pass");
     expect(status.ciGateStale).toBe(false);
     expect(status.ciGateAgeMs).toBeGreaterThanOrEqual(1_000);
     expect(status.ciGateAgeMs).toBeLessThan(CI_GATE_CACHE_TTL_MS);
     expect(fetchFn).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
     expect(
       formatCiGateLabel({
         result: status.ciGate,
@@ -83,11 +85,113 @@ describe("getDeployStatus ci-gate traffic", () => {
     ).toBe("pass");
   });
 
+  it("an old stored pass is refreshed before the response and then fresh", async () => {
+    const full = "0123456789abcdef0123456789abcdef01234567";
+    const observedAt = new Date(Date.now() - CI_GATE_CACHE_TTL_MS - 60_000);
+    const fetchFn = vi.fn(async () =>
+      Response.json({
+        check_runs: [
+          { name: "ci-gate", status: "completed", conclusion: "success" },
+        ],
+      }),
+    );
+    const writes: StoredWrite[] = [];
+    const status = await getDeployStatus(
+      { RAILWAY_GIT_COMMIT_SHA: full },
+      fetchFn,
+      mockStoredDb({ value: `${full} pass`, updatedAt: observedAt }, writes),
+    );
+    expect(status.ciGate).toBe("pass");
+    expect(status.ciGateStale).toBe(false);
+    expect(status.ciGateAgeMs).toBe(0);
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(fetchFn).toHaveBeenCalledWith(
+      expect.stringContaining(`/commits/${full}/`),
+      expect.anything(),
+    );
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.value).toBe(`${full} pass`);
+    expect(writes[0]!.updatedAt.getTime()).toBeGreaterThan(observedAt.getTime());
+    expect(
+      formatCiGateLabel({
+        result: status.ciGate,
+        stale: status.ciGateStale,
+        ageMs: status.ciGateAgeMs,
+      }),
+    ).toBe("pass");
+
+    // A second process seeds the row this refresh wrote. Still inside the TTL.
+    clearCiGateCache();
+    const againWrites: StoredWrite[] = [];
+    const again = await getDeployStatus(
+      { RAILWAY_GIT_COMMIT_SHA: full },
+      fetchFn,
+      mockStoredDb(
+        { value: writes[0]!.value, updatedAt: writes[0]!.updatedAt },
+        againWrites,
+      ),
+    );
+    expect(again.ciGate).toBe("pass");
+    expect(again.ciGateStale).toBe(false);
+    expect(again.ciGateAgeMs).toBeLessThan(CI_GATE_CACHE_TTL_MS);
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(againWrites).toEqual([]);
+  });
+
+  it("CI_GATE_RESULT does not rewrite the stored observation", async () => {
+    const full = "0123456789abcdef0123456789abcdef01234567";
+    const observedAt = new Date(Date.now() - CI_GATE_CACHE_TTL_MS - 30_000);
+    const writes: StoredWrite[] = [];
+    const fetchFn = vi.fn();
+    const status = await getDeployStatus(
+      { RAILWAY_GIT_COMMIT_SHA: full, CI_GATE_RESULT: "pass" },
+      fetchFn,
+      mockStoredDb({ value: `${full} pass`, updatedAt: observedAt }, writes),
+    );
+    expect(status.ciGate).toBe("pass");
+    expect(status.ciGateStale).toBe(false);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+
+  it("a stored pass for a different commit is not this deploy's check", async () => {
+    const full = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const fetchFn = vi.fn(async () =>
+      Response.json({
+        check_runs: [
+          { name: "ci-gate", status: "completed", conclusion: "failure" },
+        ],
+      }),
+    );
+    const writes: StoredWrite[] = [];
+    const status = await getDeployStatus(
+      { RAILWAY_GIT_COMMIT_SHA: full },
+      fetchFn,
+      mockStoredDb(
+        { value: `${other} pass`, updatedAt: new Date() },
+        writes,
+      ),
+    );
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(fetchFn).toHaveBeenCalledWith(
+      expect.stringContaining(`/commits/${full}/`),
+      expect.anything(),
+    );
+    expect(status.ciGate).toBe("fail");
+    expect(status.ciGateStale).toBe(false);
+    expect(writes.map((w) => w.value)).toEqual([`${full} fail`]);
+  });
+
   it("outage after a stored pass reports stale=true and pass (stale Ns)", async () => {
     const full = "abcdef0123456789abcdef0123456789abcdef01";
     const observedAt = new Date(Date.now() - CI_GATE_CACHE_TTL_MS - 4_000);
     const fetchFn = vi.fn(async () => new Response("down", { status: 503 }));
-    const db = mockStoredDb({ value: `${full} pass`, updatedAt: observedAt });
+    const writes: StoredWrite[] = [];
+    const db = mockStoredDb(
+      { value: `${full} pass`, updatedAt: observedAt },
+      writes,
+    );
     const env = { RAILWAY_GIT_COMMIT_SHA: full };
 
     const started = Date.now();
@@ -109,6 +213,7 @@ describe("getDeployStatus ci-gate traffic", () => {
     expect(again.ciGate).toBe("pass");
     expect(again.ciGateStale).toBe(true);
     expect(again.ciGateAgeMs).toBeGreaterThan(0);
+    expect(writes).toEqual([]);
     expect(
       formatCiGateLabel({
         result: again.ciGate,
@@ -119,7 +224,12 @@ describe("getDeployStatus ci-gate traffic", () => {
   });
 });
 
-function mockStoredDb(row: { value: string; updatedAt: Date } | null): Db {
+type StoredWrite = { value: string; updatedAt: Date };
+
+function mockStoredDb(
+  row: { value: string; updatedAt: Date } | null,
+  writes?: StoredWrite[],
+): Db {
   return {
     select() {
       return {
@@ -138,7 +248,18 @@ function mockStoredDb(row: { value: string; updatedAt: Date } | null): Db {
       throw new Error("no migrations table");
     },
     insert() {
-      throw new Error("stale read must not rewrite ci_gate_latest");
+      if (!writes) {
+        throw new Error("stale read must not rewrite ci_gate_latest");
+      }
+      return {
+        values(value: { value: string; updatedAt: Date }) {
+          return {
+            async onConflictDoUpdate() {
+              writes.push({ value: value.value, updatedAt: value.updatedAt });
+            },
+          };
+        },
+      };
     },
   } as unknown as Db;
 }
