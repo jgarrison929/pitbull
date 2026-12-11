@@ -21,6 +21,7 @@ const NAV_PAGES = [
   "/app/assistant",
   "/changelog",
   "/status",
+  "/status/migrations",
   "/roadmap",
 ] as const;
 

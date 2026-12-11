@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  RECENT_MIGRATIONS_LIMIT,
+  formatMigrationsCountLabel,
   formatMigrationsLabel,
   journalWhenStrictlyIncreases,
   loadMigrationJournal,
   namesForAppliedRows,
+  recentAppliedMigrations,
 } from "./applied-migrations";
 
 describe("namesForAppliedRows", () => {
@@ -41,6 +44,69 @@ describe("formatMigrationsLabel", () => {
     expect(formatMigrationsLabel("unavailable")).toBe("unavailable");
     expect(formatMigrationsLabel("unavailable")).not.toBe("(none)");
     expect(formatMigrationsLabel([])).not.toBe("unavailable");
+  });
+});
+
+describe("formatMigrationsCountLabel", () => {
+  it("keeps special states and counts a readable list", () => {
+    expect(formatMigrationsCountLabel(null)).toBe("not-configured");
+    expect(formatMigrationsCountLabel("unavailable")).toBe("unavailable");
+    expect(formatMigrationsCountLabel([])).toBe("(none)");
+    expect(
+      formatMigrationsCountLabel(["0000_init", "0001_sandbox_visitor"]),
+    ).toBe("2 applied");
+  });
+
+  it("must-fail: count label never invents tags or hides unavailable", () => {
+    expect(formatMigrationsCountLabel("unavailable")).not.toBe("(none)");
+    expect(formatMigrationsCountLabel("unavailable")).not.toMatch(/\d/);
+    expect(formatMigrationsCountLabel(["0000_init"])).not.toContain(
+      "0000_init",
+    );
+  });
+});
+
+describe("recentAppliedMigrations", () => {
+  const tags = [
+    "0000_init",
+    "0001_sandbox_visitor",
+    "0002_plan_line_notes",
+    "0003_real_earned_value",
+    "0004_claimed_installed_and_milestone_logs",
+    "0005_cost_hierarchy",
+    "0006_app_settings",
+  ];
+
+  it("returns newest first and caps at the glance limit", () => {
+    expect(RECENT_MIGRATIONS_LIMIT).toBe(6);
+    expect(recentAppliedMigrations(tags)).toEqual([
+      "0006_app_settings",
+      "0005_cost_hierarchy",
+      "0004_claimed_installed_and_milestone_logs",
+      "0003_real_earned_value",
+      "0002_plan_line_notes",
+      "0001_sandbox_visitor",
+    ]);
+    expect(recentAppliedMigrations(tags, 2)).toEqual([
+      "0006_app_settings",
+      "0005_cost_hierarchy",
+    ]);
+  });
+
+  it("passes through null, unavailable, and short lists", () => {
+    expect(recentAppliedMigrations(null)).toBeNull();
+    expect(recentAppliedMigrations("unavailable")).toBe("unavailable");
+    expect(recentAppliedMigrations([])).toEqual([]);
+    expect(recentAppliedMigrations(["0000_init", "0001_sandbox_visitor"])).toEqual(
+      ["0001_sandbox_visitor", "0000_init"],
+    );
+  });
+
+  it("must-fail: newest-first slice must not keep apply order or invent tags", () => {
+    const recent = recentAppliedMigrations(tags, 3) as string[];
+    expect(recent[0]).toBe("0006_app_settings");
+    expect(recent).not.toEqual(tags.slice(0, 3));
+    expect(recent.every((t) => tags.includes(t))).toBe(true);
   });
 });
 

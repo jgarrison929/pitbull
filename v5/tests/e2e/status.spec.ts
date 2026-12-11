@@ -56,9 +56,67 @@ test("status page shows version, commit, ci-gate, last-verify and health", async
     await expect(page.getByTestId("status-migrations")).toContainText(
       "0017_average_performance",
     );
+    const recent = page.getByTestId("recent-migrations");
+    await expect(recent).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Most recent migrations" })).toBeVisible();
+    const recentTags = page.getByTestId("recent-migration");
+    await expect(recentTags).toHaveCount(6);
+    // Newest first (apply order ends with the latest journal tag).
+    await expect(recentTags.first()).toContainText(/^\d{4}_/);
+    await expect(page.getByTestId("view-all-migrations")).toHaveAttribute(
+      "href",
+      "/status/migrations",
+    );
+    // Glance must not dump every tag into the Health card.
+    await expect(page.getByTestId("health-status")).not.toContainText(
+      "0000_init",
+    );
   } else {
     await expect(page.getByTestId("status-migrations")).toHaveText(
       "not-configured",
+    );
+    await expect(page.getByTestId("migrations-empty")).toHaveText(
+      "Database not configured.",
+    );
+  }
+});
+
+test("status migrations page lists every applied tag", async ({ page }) => {
+  await page.goto("/status/migrations");
+  const main = page.locator("main");
+  await expect(main.getByRole("heading", { name: "Migrations" })).toBeVisible();
+  await expect(main.getByTestId("page-purpose")).toContainText(
+    /every applied migration/i,
+  );
+  await expect(page.getByRole("link", { name: "Status" })).toHaveAttribute(
+    "href",
+    "/status",
+  );
+  if (process.env.DATABASE_URL) {
+    await expect(page.getByTestId("migrations-table")).toBeVisible();
+    const tags = page.getByTestId("migration-tag");
+    await expect(tags.filter({ hasText: "0000_init" })).toHaveCount(1);
+    await expect(
+      tags.filter({ hasText: "0017_average_performance" }),
+    ).toHaveCount(1);
+    await expect(page.getByTestId("status-migrations")).toContainText(
+      "0000_init",
+    );
+    // Newest first in the visible table.
+    await expect(tags.first()).not.toHaveText("0000_init");
+    await expect(tags.last()).toHaveText("0000_init");
+    for (const width of [320, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      const overflow = await page.evaluate(() => {
+        const doc = document.documentElement;
+        return Math.max(doc.scrollWidth, document.body?.scrollWidth ?? 0) >
+          doc.clientWidth;
+      });
+      expect(overflow, `migrations page overflows at ${width}`).toBe(false);
+    }
+  } else {
+    await expect(page.getByTestId("migrations-empty")).toHaveText(
+      "Database not configured.",
     );
   }
 });
