@@ -1,9 +1,11 @@
 import { Suspense } from "react";
 import { Assistant } from "@/components/app/assistant";
 import { Kpi, KpiStrip, PageHeader, Section } from "@/components/app/page";
+import { ScrollToHash } from "@/components/app/scroll-to-hash";
 import { Money, StatusIndex } from "@/components/app/format";
 import { PortfolioTable } from "@/components/app/portfolio-table";
 import { usdShort } from "@/lib/ev";
+import { PORTFOLIO_JOBS_ID, portfolioKpiHref } from "@/lib/portfolio-kpi";
 import {
   parsePortfolioSort,
   portfolioQueryFromRecord,
@@ -39,6 +41,7 @@ async function Portfolio({
     : portfolioData.jobs;
   const portfolio = (
     <>
+      <ScrollToHash id={PORTFOLIO_JOBS_ID} />
       <PageHeader
         title="Portfolio"
         meta={`${activeJobCount} active jobs · earned value to date`}
@@ -49,12 +52,14 @@ async function Portfolio({
           value={<Money cents={contractCents} />}
           sub={`${activeJobCount} active jobs`}
           testId="kpi-contract"
+          href={portfolioKpiHref("contract")}
         />
         <Kpi
           label="Earned to date"
           value={<Money cents={totals.earnedCents} />}
           sub={`vs ${usdShort(totals.plannedCents)} planned`}
           testId="kpi-earned"
+          href={portfolioKpiHref("earned")}
         />
         <Kpi
           label="Portfolio CPI"
@@ -66,6 +71,7 @@ async function Portfolio({
           }
           sub="earned ÷ actual · cost variance"
           testId="kpi-cpi"
+          href={portfolioKpiHref("cpi")}
         />
         <Kpi
           label="Portfolio SPI"
@@ -77,9 +83,11 @@ async function Portfolio({
           }
           sub="earned ÷ planned · schedule variance"
           testId="kpi-spi"
+          href={portfolioKpiHref("spi")}
         />
       </KpiStrip>
       <Section
+        id={PORTFOLIO_JOBS_ID}
         title="Jobs"
         meta="EAC is the sum of each job's per-item forecasts · EV/AC/PV at last lock"
       >
