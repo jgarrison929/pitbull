@@ -4,6 +4,7 @@ import path from "node:path";
 import { BODY_FONT_SELECTOR, classifyClip, COST_CATEGORY_FILTERS, COST_CATEGORY_JUNK, crawlPathname, EMPTY_STATE, ERROR_BOUNDARY_SELECTOR, evaluateCrawlRow, MIN_BODY_FONT_PX, MIN_INPUT_FONT_PX, MIN_SECONDARY_FONT_PX, MIN_TAP_PX, PAGE_BUDGET_MS, PHONE_MAX_PX, PHONE_OVERFLOW_WIDTHS, secondaryReachable, textHasMoney, FIGURE_GUARD, FIGURE_EXCEPTIONS, COMPANY_NAME, NAME_SELECTOR, srOnlyHidden, isRollupToggle } from "./checks.mjs";
 import { costItemPlanLinks, discoverDrillLinks, DRILL_ROLE_ACCESS, drillDiscoveryFailures, drillPath, partCItemFor } from "./drill.mjs";
 import { captureFailure, secretValues, startFailureRecorder } from "./evidence.mjs";
+import { bindNavTiming, createNavTiming, DEFAULT_PAGE_DEADLINE_MS, formatCrawlLog, snapshotTiming, timingFields, watchdogMessage, withPageDeadline } from "./page-timing.mjs";
 
 export const CRAWL_ROLES = ["executive", "pm", "superintendent", "foreman"];
 export const CRAWL_WIDTHS = [320, 390, 768, 1280];
@@ -665,16 +666,45 @@ const measureDom = new Function(
     "return (" + scanPage.toString() + ")(arg, classifyClip, secondaryReachable, textHasMoney, jobStripHits, closedDetails, srOnlyHidden, isRollupToggle);",
 );
 
-/** Full navigation to base+p; time is wall clock from goto until network idle (includes Playwright's 500 ms idle window). */
-export async function measurePage(page, base, p, sink, { width, role, shotDir, phoneChecks = false } = {}) {
+/** Full navigation to base+p; time is wall clock from goto until network idle (includes Playwright's 500 ms idle window). That instant is judged-loaded and idleMs. The document response time is recorded separately and does not change the budget. */
+export async function measurePage(page, base, p, sink, { width, role, shotDir, phoneChecks = false, timing = null, deadlineMs = DEFAULT_PAGE_DEADLINE_MS } = {}) {
+  const clock = timing ?? createNavTiming();
   sink.responses.length = 0;
   sink.console.length = 0;
   sink.page.length = 0;
   const t0 = Date.now();
-  const res = await page.goto(base + p, { waitUntil: "load" });
+  clock.navStartedAt = t0;
+  clock.responseAt = null;
+  clock.steps = [];
+  clock.pending.clear();
+  clock.slowestFinished = null;
+  const navTimeout = deadlineMs + 5000;
+  const phase = async (name, fn) => {
+    const started = Date.now();
+    clock.step = name;
+    clock.stepStartedAt = started;
+    try {
+      return await fn();
+    } finally {
+      clock.steps.push({ name, elapsedMs: Date.now() - started });
+    }
+  };
+  const res = await phase("goto", () => page.goto(base + p, { waitUntil: "load", timeout: navTimeout }));
+  if (clock.responseAt == null) {
+    try {
+      const responseStart = await page.evaluate(() => {
+        const nav = performance.getEntriesByType("navigation")[0];
+        return nav ? nav.responseStart : null;
+      });
+      if (Number.isFinite(responseStart)) clock.responseAt = t0 + responseStart;
+    } catch {
+      /* leave the document clock unset */
+    }
+  }
   const loadMs = Date.now() - t0;
-  await page.waitForLoadState("networkidle");
+  await phase("networkidle", () => page.waitForLoadState("networkidle", { timeout: navTimeout }));
   const idleMs = Date.now() - t0;
+  clock.step = null;
   const dom = await page.evaluate(measureDom, {
     intendedW: width ?? page.viewportSize()?.width ?? 1280,
     emptySrc: EMPTY_STATE.source,
@@ -718,6 +748,7 @@ export async function measurePage(page, base, p, sink, { width, role, shotDir, p
       shotError = `screenshot failed: ${String(error?.message ?? error).split("\n")[0]}`;
     }
   }
+  const fields = timingFields(clock, idleMs);
   return {
     ...(shotError ? { error: shotError } : {}),
     role,
@@ -727,6 +758,8 @@ export async function measurePage(page, base, p, sink, { width, role, shotDir, p
     final: page.url().startsWith(base) ? page.url().slice(base.length) : page.url(),
     loadMs,
     idleMs,
+    ...fields,
+    judgedLoadedMs: idleMs,
     responses4xx5xx: [...sink.responses],
     consoleErrors: [...sink.console],
     pageErrors: [...sink.page],
@@ -759,99 +792,204 @@ export function failedRow({ role, width, path: p, error, extra = {}, theme = nul
  * (screenshot, HTML, URL with query, console/page errors, failed requests; see evidence.mjs) while the
  * page still shows it; the failing row gets `evidence: <json file>`. Capture never changes a verdict.
  */
-export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false } = {}) {
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, signInDeadlineMs = null, log = null, progressEvery = 1 } = {}) {
+  // Sign-in stays on the page deadline unless a caller passes its own. The hang must-fail does that:
+  // its page deadline is short, and sign-in still has to finish two network-idle waits. Omitted, both clocks are deadlineMs (30 s by default).
+  const signInMs = signInDeadlineMs ?? deadlineMs;
+  const playwrightTimeout = Math.max(deadlineMs, signInMs) + 5000;
   const rows = [];
   const secrets = evidence ? (evidence.secrets ?? secretValues()) : [];
+  const budgetMs = evidence?.budgetMs ?? PAGE_BUDGET_MS;
+  let seen = 0;
+  const emit = (row) => {
+    rows.push(row);
+    seen += 1;
+    const judged = Number.isFinite(row.judgedLoadedMs) ? row.judgedLoadedMs : row.idleMs;
+    const over = Number.isFinite(judged) && judged > budgetMs;
+    const stalled = Boolean(row.watchdog) || /watchdog/.test(String(row.error ?? ""));
+    if (log && (seen % progressEvery === 0 || seen === 1 || over || stalled)) log.write(formatCrawlLog(row, budgetMs));
+    onRow?.(row);
+  };
   for (const [ri, role] of roles.entries()) {
     for (const [wi, width] of widths.entries()) {
       const height = heights?.[width] ?? null;
-      const ctx = await browser.newContext(contextFor(width, height, theme));
+      let ctx = await browser.newContext(contextFor(width, height, theme));
       // 5.0.4 theme pass: the server reads the theme cookie for first paint, so set it before any load.
       if (theme) await ctx.addCookies([{ name: THEME_COOKIE, value: theme, url: base }]);
-      const page = await ctx.newPage();
-      const sink = { responses: [], console: [], page: [] };
+      let page = await ctx.newPage();
+      page.setDefaultTimeout(playwrightTimeout);
+      page.setDefaultNavigationTimeout(playwrightTimeout);
+      let sink = { responses: [], console: [], page: [] };
       watch(page, sink);
-      const failureRecorder = evidence ? startFailureRecorder(page, secrets) : null;
+      let clock = createNavTiming();
+      let unbind = bindNavTiming(page, clock);
+      let failureRecorder = evidence ? startFailureRecorder(page, secrets) : null;
       let mark = 0;
-      const capture = (kind, label, reason) =>
-        captureFailure(page, { dir: evidence.dir, kind, label: `${role}-w${width}-${label}`, reason, recorder: failureRecorder, mark, secrets, extra: { role, width } }).catch(() => null);
-      /** measurePage + evidence: a failing or throwing load is captured before the page moves on. */
+      const timingExtra = (row) => ({
+        navStartedAt: row?.navStartedAt ?? null,
+        responseReceivedMs: row?.responseReceivedMs ?? null,
+        judgedLoadedMs: row?.judgedLoadedMs ?? null,
+        pendingWait: row?.pendingWait ?? null,
+        slowestPending: row?.slowestPending ?? null,
+        slowestRequest: row?.slowestRequest ?? null,
+      });
+      const capture = (kind, label, reason, more = {}) =>
+        captureFailure(page, { dir: evidence.dir, kind, label: `${role}-w${width}-${label}`, reason, recorder: failureRecorder, mark, secrets, extra: { role, width, ...more } }).catch(() => null);
+      const safeUrl = () => {
+        try { return page.url(); } catch { return null; }
+      };
+      const stalledRow = (href, step, extra = {}, limitMs = deadlineMs) => {
+        const elapsedMs = Math.max(0, Date.now() - (clock.navStartedAt ?? Date.now()));
+        const snap = snapshotTiming(clock);
+        const error = watchdogMessage({ role, width, url: href, elapsedMs, step, pageUrl: safeUrl(), deadlineMs: limitMs, snap });
+        return failedRow({
+          role, width, path: href, error, extra: {
+            ...extra,
+            watchdog: true,
+            navStartedAt: clock.navStartedAt ? new Date(clock.navStartedAt).toISOString() : null,
+            responseReceivedMs: snap.responseReceivedMs,
+            judgedLoadedMs: elapsedMs,
+            idleMs: elapsedMs,
+            pendingWait: snap.pendingWait ?? { name: step, elapsedMs },
+            slowestPending: snap.slowestPending,
+            slowestRequest: snap.slowestRequest,
+          }, theme, height,
+        });
+      };
+      /** measurePage + evidence: a failing or throwing load is captured before the page moves on. A watchdog is a named FAIL and marks the page wedged. */
       const load = async (href, extra = {}) => {
         mark = failureRecorder?.mark() ?? 0;
-        let row;
-        try {
-          row = { ...(await measurePage(page, base, href, sink, { width, role, shotDir: shotDir && theme ? path.join(shotDir, theme) : shotDir, phoneChecks })), ...extra };
-          if (theme) Object.assign(row, { theme, height: page.viewportSize()?.height ?? height });
-        } catch (error) {
-          // S1: one load that throws is one FAIL row (with its error); the crawl goes on to the next load.
-          const message = `load threw: ${String(error?.message ?? error).split("\n")[0]}`;
-          if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message);
-          row = failedRow({ role, width, path: href, error: message, extra, theme, height: page.viewportSize()?.height ?? height });
+        clock.navStartedAt = Date.now();
+        clock.responseAt = null;
+        clock.step = "navigation";
+        clock.stepStartedAt = clock.navStartedAt;
+        const shot = shotDir && theme ? path.join(shotDir, theme) : shotDir;
+        const raced = await withPageDeadline(
+          () => measurePage(page, base, href, sink, { width, role, shotDir: shot, phoneChecks, timing: clock, deadlineMs }),
+          deadlineMs,
+        );
+        if (raced.watchdog) {
+          const row = stalledRow(href, clock.step || "navigation", extra);
+          if (evidence) await Promise.race([capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, row.error, timingExtra(row)), sleep(1000)]);
           return row;
         }
+        if (raced.error) {
+          // S1: one load that throws is one FAIL row (with its error); the crawl goes on to the next load.
+          const message = `load threw: ${String(raced.error?.message ?? raced.error).split("\n")[0]}`;
+          if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message);
+          return failedRow({ role, width, path: href, error: message, extra, theme, height: page.viewportSize()?.height ?? height });
+        }
+        const row = { ...raced.value, ...extra };
+        if (theme) Object.assign(row, { theme, height: page.viewportSize()?.height ?? height });
         if (evidence) {
           const f = row.scheduleDenial
             ? scheduleDenialFailures(row)
-            : evaluateCrawlRow(row, { budgetMs: evidence.budgetMs ?? PAGE_BUDGET_MS, phoneChecks });
+            : evaluateCrawlRow(row, { budgetMs, phoneChecks });
           if (f.length) {
-            const files = await capture(row.drill ? "drill" : row.partC ? `partc-${row.partC}` : "crawl", href, f.join("; "));
+            const files = await capture(row.drill ? "drill" : row.partC ? `partc-${row.partC}` : "crawl", href, f.join("; "), timingExtra(row));
             if (files?.json) row.evidence = files.json;
           }
         }
         return row;
       };
+      const reopen = async () => {
+        failureRecorder?.stop();
+        unbind?.();
+        await Promise.race([ctx.close().catch(() => {}), sleep(2000)]);
+        ctx = await browser.newContext(contextFor(width, height, theme));
+        if (theme) await ctx.addCookies([{ name: THEME_COOKIE, value: theme, url: base }]);
+        page = await ctx.newPage();
+        page.setDefaultTimeout(playwrightTimeout);
+        page.setDefaultNavigationTimeout(playwrightTimeout);
+        sink = { responses: [], console: [], page: [] };
+        watch(page, sink);
+        clock = createNavTiming();
+        unbind = bindNavTiming(page, clock);
+        failureRecorder = evidence ? startFailureRecorder(page, secrets) : null;
+        clock.navStartedAt = Date.now();
+        clock.step = "sign-in";
+        clock.stepStartedAt = clock.navStartedAt;
+        const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
+        return !(signed.watchdog || signed.error);
+      };
       try {
-        try {
-          await signInRole(page, base, role);
-        } catch (error) {
+        clock.navStartedAt = Date.now();
+        clock.step = "sign-in";
+        clock.stepStartedAt = clock.navStartedAt;
+        const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
+        if (signed.watchdog || signed.error) {
           // S1: a failed sign-in is a FAIL row for every page this role × width would have loaded; the crawl goes on.
-          const message = `sign-in as ${role} threw: ${String(error?.message ?? error).split("\n")[0]}`;
-          if (evidence) await capture("crawl", "/login", message);
+          const sample = signed.watchdog ? stalledRow("/login", "sign-in", {}, signInMs) : null;
+          const message = sample
+            ? sample.error
+            : `sign-in as ${role} threw: ${String(signed.error?.message ?? signed.error).split("\n")[0]}`;
+          if (evidence) await Promise.race([capture("crawl", "/login", message, sample ? timingExtra(sample) : {}), sleep(1000)]);
           for (const p of pages) {
-            const row = failedRow({ role, width, path: p, error: message, theme, height });
-            rows.push(row);
-            onRow?.(row);
+            emit(failedRow({
+              role, width, path: p, error: message, theme, height,
+              extra: sample ? { watchdog: true, navStartedAt: sample.navStartedAt, responseReceivedMs: sample.responseReceivedMs, judgedLoadedMs: sample.judgedLoadedMs, idleMs: sample.idleMs, pendingWait: sample.pendingWait, slowestPending: sample.slowestPending, slowestRequest: sample.slowestRequest } : {},
+            }));
           }
           continue;
         }
         const found = new Set();
         const planCards = {};
-        for (const p of pages) {
+        let wedged = false;
+        for (let pi = 0; pi < pages.length; pi++) {
+          const p = pages[pi];
           const row = await load(p);
-          rows.push(row);
-          onRow?.(row);
-          const job = drill && !row.loadFailed && p.match(/^\/app\/jobs\/([^/]+)$/)?.[1];
+          const job = drill && !row.loadFailed && !row.watchdog && p.match(/^\/app\/jobs\/([^/]+)$/)?.[1];
           if (job && drill.seedItems[job]) {
-            const d = await discoverDrillLinks(page);
-            const record = { role, width, job, containers: d.containers, hrefs: d.hrefs, estimateStatus: d.estimateStatus, planCardHrefs: d.planCardHrefs };
-            drill.records.push(record);
-            if (evidence) {
-              const f = drillDiscoveryFailures([record], { [job]: drill.seedItems[job] }, { roles: [role], widths: [width], access: drill.access ?? DRILL_ROLE_ACCESS });
-              if (f.length) await capture("drill-discovery", p, f.join("; "));
+            clock.step = "discover-drill-links";
+            clock.stepStartedAt = Date.now();
+            const discovered = await withPageDeadline(() => discoverDrillLinks(page), deadlineMs);
+            if (discovered.watchdog || discovered.error) {
+              const message = discovered.watchdog
+                ? stalledRow(p, "discover-drill-links").error
+                : `load threw: ${String(discovered.error?.message ?? discovered.error).split("\n")[0]}`;
+              row.watchdog = discovered.watchdog || row.watchdog;
+              row.error = message;
+              if (evidence) await Promise.race([capture("drill-discovery", p, message, timingExtra(row)), sleep(1000)]);
+            } else {
+              const d = discovered.value;
+              const record = { role, width, job, containers: d.containers, hrefs: d.hrefs, estimateStatus: d.estimateStatus, planCardHrefs: d.planCardHrefs };
+              drill.records.push(record);
+              if (evidence) {
+                const f = drillDiscoveryFailures([record], { [job]: drill.seedItems[job] }, { roles: [role], widths: [width], access: drill.access ?? DRILL_ROLE_ACCESS });
+                if (f.length) await capture("drill-discovery", p, f.join("; "));
+              }
+              for (const h of d.hrefs) found.add(h);
+              planCards[job] = d.planCardHrefs;
             }
-            for (const h of d.hrefs) found.add(h);
-            planCards[job] = d.planCardHrefs;
+          }
+          emit(row);
+          if (row.watchdog) {
+            wedged = true;
+            const back = await reopen();
+            if (!back) {
+              const message = stalledRow("/login", "sign-in", {}, signInMs).error;
+              for (let n = pi + 1; n < pages.length; n++) emit(failedRow({ role, width, path: pages[n], error: message, extra: { watchdog: true }, theme, height }));
+              break;
+            }
+            wedged = false;
           }
         }
+        if (wedged) continue;
         if (schedule) {
           const scheduleAccess = schedule.access ?? SCHEDULE_ROLE_ACCESS;
           const denied = scheduleAccess[role] === false
             ? [...(schedule.jobs ?? []), ...(schedule.deniedJobs ?? [])]
             : (schedule.deniedJobs ?? []);
-          for (const job of denied) {
-            const row = await load(schedulePath(job), { scheduleDenial: true });
-            rows.push(row);
-            onRow?.(row);
-          }
+          for (const job of denied) emit(await load(schedulePath(job), { scheduleDenial: true }));
         }
         const access = drill?.access ?? DRILL_ROLE_ACCESS;
         for (const it of drill?.plan.get(`${role}@${width}`) ?? []) {
           // Only discovered links are followed; an undiscovered item stays unloaded and fails coverage.
           const href = access[role] === false ? drillPath(it.job, it.code) : found.has(it.path) ? it.path : null;
           if (!href) continue;
-          const row = await load(href, { drill: true });
-          rows.push(row);
-          onRow?.(row);
+          emit(await load(href, { drill: true }));
         }
         for (const job of drill?.partC?.active ?? []) {
           // Part C crawl check 4: one cost item page + one plan page for this active job at this role×width.
@@ -865,9 +1003,17 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           if (want && found.has(want)) {
             partCRecord.costItemPath = want;
             const row = await load(want, { partC: "cost-item", job });
-            rows.push(row);
-            onRow?.(row);
-            planLinks = await costItemPlanLinks(page);
+            clock.step = "cost-item-plan-links";
+            clock.stepStartedAt = Date.now();
+            const linked = await withPageDeadline(() => costItemPlanLinks(page), deadlineMs);
+            if (linked.watchdog || linked.error) {
+              const message = linked.watchdog
+                ? stalledRow(want, "cost-item-plan-links").error
+                : `load threw: ${String(linked.error?.message ?? linked.error).split("\n")[0]}`;
+              row.watchdog = linked.watchdog || row.watchdog;
+              row.error = row.error ?? message;
+            } else planLinks = linked.value ?? [];
+            emit(row);
           }
           const planHref = planLinks[0] ?? planCards[job]?.[0] ?? null;
           if (!planHref) {
@@ -876,13 +1022,12 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           }
           partCRecord.planPath = planHref;
           partCRecord.planSource = planLinks[0] ? "cost item labor row" : "job page plan card";
-          const row = await load(planHref, { partC: "plan", job });
-          rows.push(row);
-          onRow?.(row);
+          emit(await load(planHref, { partC: "plan", job }));
         }
       } finally {
         failureRecorder?.stop();
-        await ctx.close();
+        unbind?.();
+        await Promise.race([ctx.close().catch(() => {}), sleep(2000)]);
       }
     }
   }

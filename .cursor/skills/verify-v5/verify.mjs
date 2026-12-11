@@ -8,11 +8,12 @@
 // Usage: node .cursor/skills/verify-v5/verify.mjs [--url URL] [--commit SHA] [--wait SECONDS] [--shots DIR]
 //        [--main-ci auto|on|off] [--max-green-age-hours 24] [--page-budget-ms 1500] [--self-check]
 //        [--rc SHA] [--rc-version 5.0.4] [--phone-checks] [--target staging|production]
+//        [--page-deadline-ms 30000] [--crawl-progress-every 1]
 // A non-localhost --url (including the staging default) is refused unless --target staging|production or
 // PV_VERIFY_TARGET names the target explicitly (target-guard.mjs).
 // Writes evidence to .cursor/skills/verify-v5/evidence/<timestamp>/ and exits 1 on any failed check.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +31,9 @@ import {
   newestV5Tag,
   resolveTarget,
   PAGE_BUDGET_MS,
+  COST_CATEGORY_FILTERS,
+  FOREMAN_CPI_WIDTHS,
+  foremanCpiCoverageFailures,
   runStep,
   notExecutedChecks,
   bannedStringsCheck,
@@ -44,7 +48,10 @@ import { E6_NAME, evaluateE6, runE6 } from "./e6.mjs";
 import { evaluateJourney504, runJourneys504 } from "./journey504.mjs";
 import { demoPathPass, evaluateDemoPath, doneStatePass, evaluateDoneState, evaluatePassRows, pagePass, PASSES as SPEC504_PASSES } from "./spec504.mjs";
 import { AXE_PASSES, AXE_THEMES, axePass, C4_OPTIONS, evaluateAxeRows, loadAxeSource } from "./axe.mjs";
-import { crawl, navCrawlPages, CRAWL_ROLES, SPEC_504_SIZES, SPEC_504_THEMES, spec504LoadCount, crawl504Want, E1_EXTRA, e1ExtraCoverageFailures, themeFailures, CRAWL_WIDTHS, expectedNavLoads, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
+import { crawl, contextFor, navCrawlPages, signInRole, CRAWL_ROLES, SPEC_504_SIZES, SPEC_504_THEMES, spec504LoadCount, crawl504Want, E1_EXTRA, e1ExtraCoverageFailures, themeFailures, CRAWL_WIDTHS, expectedNavLoads, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
+import { runDeadClick130 } from "./dead-click.mjs";
+import { parsePageDeadlineMs, parseProgressEvery } from "./page-timing.mjs";
+import { createRunLog } from "./stream-log.mjs";
 import { DRILL_ROLE_ACCESS, drillItemList, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillLoadPlan, expectedDrillLoads, loadSeedCrawlTargets, PART_C_CHECK_4, partCFailures, seedChildEnv } from "./drill.mjs";
 import { resolveDefaultCommit } from "./default-commit.mjs";
 import { readMainCi, readRelease, resolvePrefix } from "./main-ci.mjs";
@@ -112,6 +119,9 @@ const { values: args } = parseArgs({
     // Phone layout checks (overflow, tap, text, clipping, one-tap). Also on for --rc at 5.0.4+.
     // Default crawl and 5.0.2 / 5.0.3 per-PR verifies leave this off.
     "phone-checks": { type: "boolean", default: false },
+    // Hard deadline per crawl navigation. Does not change --page-budget-ms.
+    "page-deadline-ms": { type: "string", default: "30000" },
+    "crawl-progress-every": { type: "string", default: "1" },
   },
 });
 
@@ -128,6 +138,15 @@ args.target = gate.flag;
 const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(baseUrl);
 if (!["auto", "on", "off"].includes(args["main-ci"])) {
   console.error(`--main-ci must be auto, on or off (got ${args["main-ci"]})`);
+  process.exit(1);
+}
+let pageDeadlineMs;
+let crawlProgressEvery;
+try {
+  pageDeadlineMs = parsePageDeadlineMs(args["page-deadline-ms"]);
+  crawlProgressEvery = parseProgressEvery(args["crawl-progress-every"]);
+} catch (error) {
+  console.error(error.message ?? error);
   process.exit(1);
 }
 // Production expects the newest v5 release tag; staging the last green main commit. No skip path:
@@ -215,7 +234,32 @@ const SECRETS = secretValues(process.env);
 const safe = (x) => redactText(x, SECRETS);
 
 const checks = [];
-const check = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+const log = createRunLog(path.join(outDir, "run.log"));
+const say = (line) => log.write(safe(line));
+const record = (entry) => {
+  checks.push(entry);
+  say(`${entry.ok ? "PASS" : "FAIL"} ${entry.name} (${entry.detail})`);
+};
+const check = (name, ok, detail) => record({ name, ok: Boolean(ok), detail });
+const pagesLog = path.join(outDir, "pages.jsonl");
+const onCrawlRow = (row) => {
+  appendFileSync(pagesLog, safeJson({
+    role: row.role ?? null,
+    width: row.width ?? null,
+    path: row.path ?? null,
+    final: row.final ?? null,
+    status: row.status ?? null,
+    navStartedAt: row.navStartedAt ?? null,
+    responseReceivedMs: row.responseReceivedMs ?? null,
+    judgedLoadedMs: row.judgedLoadedMs ?? null,
+    idleMs: row.idleMs ?? null,
+    pendingWait: row.pendingWait ?? null,
+    slowestPending: row.slowestPending ?? null,
+    slowestRequest: row.slowestRequest ?? null,
+    watchdog: Boolean(row.watchdog) || /watchdog step/.test(String(row.error ?? "")),
+    error: row.error ?? null,
+  }, SECRETS) + "\n");
+};
 /** Visible, non-failing results (e.g. main HEAD red). Printed as WARN and kept in result.json. */
 const warnings = [];
 /** Runs one flow; a thrown error becomes a FAIL line instead of ending the run. */
@@ -255,7 +299,10 @@ if (mainCiOn) {
   const results = commitResults({ target, mainCi, mainCiError, release, releaseError, deployedFull: deployedForMainRule(rc?.sha, deployedFull), maxAgeHours: Number(args["max-green-age-hours"]) });
   writeFileSync(path.join(outDir, "main-ci.json"), safeJson({ target, ...mainCi, release, deployedFull, rc: rc ?? null, results }, SECRETS));
   for (const r of results) {
-    if (r.severity === "WARN") warnings.push({ name: r.name, detail: r.detail });
+    if (r.severity === "WARN") {
+      warnings.push({ name: r.name, detail: r.detail });
+      say(`WARN ${r.name} (${r.detail})`);
+    }
     else check(r.name, r.severity === "PASS", r.detail);
   }
 }
@@ -300,6 +347,11 @@ const NAV_CRAWL_CHECKS = [
   "nav crawl discovers every seeded cost-item drill-down",
   "nav crawl loads every seeded cost-item drill-down",
   `${PART_C_CHECK_4}: one cost item page + one plan page per active job, 4 roles × 4 viewports`,
+  "page watchdog",
+  "foreman CPI wording covers every cost category",
+  "#130 tab cap",
+  "#130 company name",
+  "#130 assistant card",
 ];
 
 /** Visible-text banned hits across crawled pages (label: "matched"). */
@@ -433,6 +485,17 @@ try {
   await page.close();
   await flows(browser);
   await navCrawl(browser);
+  await step("#130 dead clicks: company name and assistant card", async () => {
+    const ctx = await browser.newContext(contextFor(1280));
+    const page130 = await ctx.newPage();
+    try {
+      await signInRole(page130, base, "foreman");
+      const lines = await runDeadClick130(page130);
+      for (const line of lines) check(line.name, line.ok, line.detail);
+    } finally {
+      await ctx.close();
+    }
+  });
   await numberChecks(browser);
 } catch (error) {
   // A dead deploy used to reach only the process crash handler, which prints "verify-v5 crashed"
@@ -445,7 +508,7 @@ try {
 
 // S2: the checks recorded only inside the nav crawl step. If the step died (or never ran), each one is a FAIL marked
 // NOT EXECUTED instead of vanishing from the results.
-checks.push(...notExecutedChecks(checks, NAV_CRAWL_CHECKS, rcSignals.crawlRan ? "nav crawl step ended before recording it" : "the nav crawl did not finish, so this check produced no evidence"));
+for (const missed of notExecutedChecks(checks, NAV_CRAWL_CHECKS, rcSignals.crawlRan ? "nav crawl step ended before recording it" : "the nav crawl did not finish, so this check produced no evidence")) record(missed);
 {
   // S3: names exactly what was scanned; the nav-crawl rows are scanned here too, and nothing unscanned is "clean".
   const b = bannedStringsCheck({ scanned: bannedScanned, hits: bannedHitList, navRows: navRowsForBanned });
@@ -479,7 +542,8 @@ async function navCrawl(browser) {
   };
   await step("nav crawl: 4 roles × pages × 320/390/768/1280", async () => {
     const rows = [];
-    for (const [i, pass] of plan.entries()) rows.push(...(await crawl(browser, base, { pages: pass.pages, widths: pass.widths, shotDir: crawlShots, drill: i === 0 ? drill : undefined, schedule, phoneChecks, evidence: { dir: failureDir, budgetMs, secrets: SECRETS } })));
+    const crawlOpts = { deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow };
+    for (const [i, pass] of plan.entries()) rows.push(...(await crawl(browser, base, { pages: pass.pages, widths: pass.widths, shotDir: crawlShots, drill: i === 0 ? drill : undefined, schedule, phoneChecks, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, ...crawlOpts })));
     const failures = rows.filter((r) => !r.scheduleDenial).flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks }));
     navRowsForBanned = rows;
     rcSignals.crawlRan = true;
@@ -559,6 +623,21 @@ async function navCrawl(browser) {
       `active jobs ${seedTargets.active.join(", ")} (seed); ${partCRows.length}/${expectedPartC} loads (${partCRows.filter((r) => r.partC === "cost-item").length} cost item, ${partCRows.filter((r) => r.partC === "plan").length} plan), ${partC.length} failures; slowest ${slowPartC?.idleMs} ms (${slowPartC?.role}@${slowPartC?.width} ${slowPartC?.path})` +
         (partC.length ? ` — ${partC.slice(0, 6).join("; ")}` : ""),
     );
+    const watchdogRows = rows.filter((r) => r.watchdog || /watchdog step/.test(String(r.error ?? "")));
+    check(
+      "page watchdog",
+      watchdogRows.length === 0,
+      watchdogRows.length === 0
+        ? `no crawl step exceeded ${pageDeadlineMs} ms`
+        : watchdogRows.slice(0, 4).map((r) => r.error).join("; "),
+    );
+    const cpiCoverage = foremanCpiCoverageFailures(rows, { jobs: seedJobNumbers, categories: COST_CATEGORY_FILTERS, widths: FOREMAN_CPI_WIDTHS });
+    check(
+      "foreman CPI wording covers every cost category",
+      cpiCoverage.length === 0,
+      `categories ${COST_CATEGORY_FILTERS.join(", ")} + unfiltered at ${FOREMAN_CPI_WIDTHS.join(" and ")}` +
+        (cpiCoverage.length ? ` — ${cpiCoverage.slice(0, 8).join("; ")}` : ` (${seedJobNumbers.length} jobs)`),
+    );
   });
   // 5.0.4 "Mobile and layout checks (all slices)" (main 4c9d3539): the spec viewports 320×568, 390×844 and
   // 1280×800, in light and dark. Runs only with the 5.0.4 phone checks on (rc ≥ 5.0.4 or --phone-checks).
@@ -567,9 +646,9 @@ async function navCrawl(browser) {
       const heights = Object.fromEntries(SPEC_504_SIZES.map((s) => [s.width, s.height]));
       const rows = [];
       for (const theme of SPEC_504_THEMES) {
-        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS } })));
+        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow })));
         // 5.0.4-e check 1: the 04-210 cost item page, PM and executive, 320×568 and 390×844.
-        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS } })));
+        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow })));
       }
       const failures = [...themeFailures(rows), ...e1ExtraCoverageFailures(rows), ...rows.flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks: true }).map((f) => `${r.theme}: ${f}`))];
       rcSignals.crawlFailures = [...(rcSignals.crawlFailures ?? []), ...failures];
@@ -1011,7 +1090,7 @@ if (rc) {
     historyError = String(error.message ?? error).split("\n")[0];
   }
   const healthOk = health.status === 200 && health.body?.status === "ok" && health.body?.db === "ok";
-  checks.push(...buildRcChecks({
+  for (const rcCheck of buildRcChecks({
     history,
     historyError,
     crawlRan: rcSignals.crawlRan,
@@ -1019,7 +1098,7 @@ if (rc) {
     migrationsLabel,
     healthOk,
     executedItems: rcSignals.executed504 ? SPEC504_EXECUTED_ITEMS : [],
-  }));
+  })) record(rcCheck);
   const merges = history?.merges ?? [];
   const attributed = attributeChecks(checks, merges);
   checks.splice(0, checks.length, ...attributed);
@@ -1058,9 +1137,7 @@ let stampFailed = false;
 if (passed && process.env.VERIFY_TOKEN) {
   if (!FULL_SHA.test(expectedFull)) {
     stampFailed = true;
-    console.log(
-      `stamp failed: commit must be full 40-char SHA (got length ${expectedFull.length})`,
-    );
+    say(`stamp failed: commit must be full 40-char SHA (got length ${expectedFull.length})`);
   } else {
     try {
       const res = await fetch(`${base}/api/verify/stamp`, {
@@ -1073,32 +1150,31 @@ if (passed && process.env.VERIFY_TOKEN) {
       });
       const body = await res.json().catch(() => ({}));
       if (res.ok) {
-        console.log(`stamped last-verify ${body.lastVerifyAt ?? checkedAt}`);
+        say(`stamped last-verify ${body.lastVerifyAt ?? checkedAt}`);
       } else {
         stampFailed = true;
-        console.log(`stamp failed HTTP ${res.status}: ${safeJson(body, SECRETS, 0)}`);
+        say(`stamp failed HTTP ${res.status}: ${safeJson(body, SECRETS, 0)}`);
       }
     } catch (error) {
       stampFailed = true;
-      console.log(`stamp failed: ${safe(error.message ?? error)}`);
+      say(`stamp failed: ${safe(error.message ?? error)}`);
     }
   }
 } else if (passed && !process.env.VERIFY_TOKEN) {
-  console.log("VERIFY_TOKEN unset — /status last-verify not stamped");
+  say("VERIFY_TOKEN unset — /status last-verify not stamped");
 }
 
 const verified = passed && !stampFailed;
-for (const c of checks) console.log(safe(`${c.ok ? "PASS" : "FAIL"} ${c.name} (${c.detail})`));
-for (const w of warnings) console.log(safe(`WARN ${w.name} (${w.detail})`));
-if (stampFailed) console.log("FAIL stamp last-verify (VERIFY_TOKEN set but stamp failed)");
+if (stampFailed) say("FAIL stamp last-verify (VERIFY_TOKEN set but stamp failed)");
 const failedCount = checks.filter((c) => !c.ok).length;
-console.log(
+say(
   `summary: ${checks.length - failedCount}/${checks.length} checks passed, ${failedCount} failed, ${warnings.length} warning(s)` +
     (warnings.length ? ` — ${warnings.map((w) => w.name).join("; ")}` : ""),
 );
-console.log(`${verified ? "VERIFIED" : "NOT VERIFIED"} ${base} at ${expectedFull}${warnings.length ? ` (${warnings.length} WARN)` : ""}`);
-console.log(`evidence: ${path.relative(repo, outDir)}`);
-if (existsSync(failureDir)) console.log(`failure evidence: ${path.relative(repo, failureDir)} (${readdirSync(failureDir).filter((f) => f.endsWith(".json")).length} captures)`);
-if (shotDir !== outDir) console.log(`screenshots: ${shotDir}`);
+say(`${verified ? "VERIFIED" : "NOT VERIFIED"} ${base} at ${expectedFull}${warnings.length ? ` (${warnings.length} WARN)` : ""}`);
+say(`evidence: ${path.relative(repo, outDir)}`);
+if (existsSync(failureDir)) say(`failure evidence: ${path.relative(repo, failureDir)} (${readdirSync(failureDir).filter((f) => f.endsWith(".json")).length} captures)`);
+if (shotDir !== outDir) say(`screenshots: ${shotDir}`);
+log.close();
 process.exit(verified ? 0 : 1);
 }

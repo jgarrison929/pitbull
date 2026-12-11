@@ -37,7 +37,15 @@ import {
   evaluateFigures,
   isRollupToggle,
   srOnlyHidden,
+  parseCostCategories,
+  foremanCpiCoverageFailures,
+  COST_CATEGORY_FILTERS,
+  FOREMAN_CPI_WIDTHS,
+  PAGE_BUDGET_MS,
 } from "./checks.mjs";
+import { TAB_CAP, runDeadClick130 } from "./dead-click.mjs";
+import { pageTimingClause, parsePageDeadlineMs, withPageDeadline, DEFAULT_PAGE_DEADLINE_MS } from "./page-timing.mjs";
+import { createRunLog } from "./stream-log.mjs";
 import { evaluateJourney504, JOURNEYS504, superApproveDoneFailures } from "./journey504.mjs";
 import { sinceLockText } from "./e6.mjs";
 import { parseLsRemoteTags } from "./main-ci.mjs";
@@ -2984,4 +2992,87 @@ console.log(`ok: checks.test.mjs (${results.length} cases)`);
   assert.deepEqual(short, ["5.0.4-e check 1: no dark executive@320 load of /app/jobs/25-031/cost-items/04-210"]);
   assert.ok(E1_PATHS.includes(E1_EXTRA.path), "evaluateFigures applies e-1 to the 04-210 rows");
   console.log("FAILS as expected: crawl504 missing the dark executive@320 04-210 load; passes: all 8 04-210 loads, want counts them");
+}
+
+// ---- page timing split, watchdog, streaming log, #130 tab cap, foreman category CPI ----
+{
+  assert.equal(PAGE_BUDGET_MS, 1500);
+  assert.equal(DEFAULT_PAGE_DEADLINE_MS, 30_000);
+  assert.equal(parsePageDeadlineMs(undefined), 30_000);
+  assert.throws(() => parsePageDeadlineMs("0"), /page-deadline-ms/);
+  assert.deepEqual(COST_CATEGORY_FILTERS, parseCostCategories(readFileSync(path.join(here, "../../../v5/src/lib/cost-category.ts"), "utf8")));
+  assert.deepEqual(FOREMAN_CPI_WIDTHS, [390, 1280]);
+  const budgetRow = { ...good, idleMs: 1501, responseReceivedMs: 79, judgedLoadedMs: 1501, pendingWait: { name: "networkidle", elapsedMs: 12285 }, slowestPending: { method: "GET", url: "http://127.0.0.1/api/hold", elapsedMs: 12000 } };
+  const over = evaluateCrawlRow(budgetRow);
+  assert.ok(over.some((x) => /1501 ms > 1500 ms budget/.test(x)), JSON.stringify(over));
+  const split = over.find((x) => /budget/.test(x));
+  assert.match(split, /response-received 79 ms, judged-loaded 1501 ms/);
+  assert.match(split, /server\/response 79 ms, client\/harness 1422 ms after the response/);
+  assert.match(split, /slowest pending wait: networkidle 12285 ms/);
+  assert.match(split, /slowest pending request: GET http:\/\/127\.0\.0\.1\/api\/hold 12000 ms/);
+  mustPass("1500 ms still passes when the document was 79 ms", evaluateCrawlRow({ ...budgetRow, idleMs: 1500, judgedLoadedMs: 1500 }));
+  mustFail("page at 1501 ms with no timing fields keeps the budget", evaluateCrawlRow({ ...good, idleMs: 1501 }));
+  assert.equal(pageTimingClause({ ...good, idleMs: 1501 }), "", "no timing fields, no diagnostic clause");
+  const categories = COST_CATEGORY_FILTERS;
+  const jobs = ["25-031"];
+  const covered = [];
+  for (const width of FOREMAN_CPI_WIDTHS) {
+    covered.push({ role: "foreman", width, path: "/app/jobs/25-031", text: "Cedar Creek", loadFailed: false });
+    for (const category of categories) {
+      const clean = { ...good, role: "foreman", width, path: `/app/jobs/25-031?category=${category}`, final: `/app/jobs/25-031?category=${category}`, text: `${category} current estimate. Earned and actual are the whole cost code, not this category.`, seededCounts: { costRows: 2, categoryEmpty: 0 } };
+      mustPass(`foreman ${category}@${width} without CPI`, evaluateCrawlRow(clean));
+      const bad = evaluateCrawlRow({ ...clean, text: `${clean.text} CPI 0.97` });
+      mustFail(`foreman ${category}@${width} CPI`, bad);
+      assert.match(bad.join("\n"), new RegExp(`foreman@${width} /app/jobs/25-031\\?category=${category}: 5\\.0\\.4-b check 2: foreman sees the word CPI`));
+      covered.push({ role: "foreman", width, path: clean.path, text: clean.text, loadFailed: false });
+    }
+    const unfiltered = { ...good, role: "foreman", width, path: "/app/jobs/25-031", final: "/app/jobs/25-031", text: "CPI on the unfiltered job" };
+    mustFail(`foreman unfiltered@${width} CPI`, evaluateCrawlRow(unfiltered));
+  }
+  mustPass("foreman CPI coverage for every category and the unfiltered page", foremanCpiCoverageFailures(covered, { jobs, categories }));
+  const missing = foremanCpiCoverageFailures(covered.filter((r) => !r.path.endsWith("category=sub") || r.width !== 1280), { jobs, categories });
+  assert.ok(missing.some((x) => /foreman@1280 \/app\/jobs\/25-031\?category=sub: sub CPI wording not checked/.test(x)), JSON.stringify(missing));
+  const stalled = foremanCpiCoverageFailures(covered.map((r) => r.path.endsWith("category=equipment") && r.width === 390 ? { ...r, loadFailed: true, text: "" } : r), { jobs, categories });
+  assert.ok(stalled.some((x) => /category=equipment: equipment CPI wording not checked/.test(x)), JSON.stringify(stalled));
+  let releaseHung;
+  const hungWork = new Promise((resolve) => { releaseHung = resolve; });
+  const timed = await withPageDeadline(() => hungWork, 40);
+  assert.equal(timed.watchdog, true);
+  releaseHung("late");
+  const next = await withPageDeadline(async () => "continued", 200);
+  assert.equal(next.value, "continued");
+  const logDir = mkdtempSync(path.join(os.tmpdir(), "verify-log-"));
+  const logPath = path.join(logDir, "run.log");
+  const runLog = createRunLog(logPath);
+  runLog.write("crawl foreman@390 /app/jobs/25-031 response-received 79 ms, judged-loaded 12364 ms");
+  const streamed = readFileSync(logPath, "utf8");
+  assert.match(streamed, /response-received 79 ms, judged-loaded 12364 ms/);
+  runLog.write("summary: 1/2 checks passed, 1 failed, 0 warning(s)");
+  runLog.close();
+  assert.match(readFileSync(logPath, "utf8"), /summary: 1\/2 checks passed, 1 failed/);
+  rmSync(logDir, { recursive: true, force: true });
+  let tabs = 0;
+  const capPage = {
+    url: () => "http://127.0.0.1/app",
+    keyboard: { press: async () => { tabs += 1; } },
+  };
+  const capLines = await runDeadClick130(capPage, {
+    cap: TAB_CAP,
+    readFocus: async () => ({ testId: `button-${tabs}`, tag: "BUTTON" }),
+    readCompany: async () => "/app",
+    readCard: async () => ({ missing: false, testId: "action-open", href: "/app/jobs/25-031" }),
+  });
+  assert.equal(capLines.filter((line) => line.name === "#130 tab cap" && line.ok === false).length, 1);
+  assert.match(capLines[0].detail, /80 Tab presses/);
+  assert.match(capLines[0].detail, /url http:\/\/127\.0\.0\.1\/app/);
+  assert.equal(capLines.find((line) => line.name === "#130 company name").ok, true, "company check still ran");
+  assert.equal(capLines.find((line) => line.name === "#130 assistant card").ok, true, "card check still ran");
+  const reached = await runDeadClick130(capPage, {
+    cap: TAB_CAP,
+    readFocus: async () => ({ testId: "company-name", tag: "A" }),
+    readCompany: async () => "/app",
+    readCard: async () => ({ missing: false, testId: "action-open", href: "/app" }),
+  });
+  assert.equal(reached.find((line) => line.name === "#130 tab cap").ok, true);
+  console.log(`passes: timing split keeps the 1500 ms budget (79 ms response, 1501 ms judged-loaded FAILs); categories ${categories.join(", ")} + unfiltered at 390 and 1280; watchdog returns and the next step runs; log flushes before close; #130 cap is one FAIL and the other checks run`);
 }
