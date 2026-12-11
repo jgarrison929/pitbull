@@ -19,7 +19,9 @@ test("the company name in the header opens the portfolio", async ({ page }) => {
   await expect(company).toHaveText("Summit Highway & Bridge");
   await company.click();
   await expect(page).toHaveURL(/\/app$/);
-  await expect(page.getByRole("heading", { name: "Portfolio" })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "What needs you today" }),
+  ).toBeVisible();
 });
 
 test("clicking an assistant result card body opens its target", async ({
@@ -28,6 +30,9 @@ test("clicking an assistant result card body opens its target", async ({
   await signIn(page, "foreman");
   const rail = page.getByTestId("assistant-rail");
   const card = rail.getByTestId("action-result").first();
+  // The transcript scrolls to the latest entry, so the first card can sit
+  // above the rail's scrollport until we bring it into view.
+  await card.scrollIntoViewIfNeeded();
   const link = card.getByTestId("action-open");
   const href = await link.getAttribute("href");
   expect(href).toBeTruthy();
@@ -59,6 +64,7 @@ test("the assistant Open link is a keyboard control", async ({ page }) => {
     .first();
   const href = await link.getAttribute("href");
   expect(href).toBeTruthy();
+  await link.scrollIntoViewIfNeeded();
   await link.focus();
   await expect(link).toBeFocused();
   await page.keyboard.press("Enter");
@@ -73,6 +79,7 @@ test("a control inside the assistant card is not covered by the Open link", asyn
     .getByTestId("assistant-rail")
     .getByTestId("action-result")
     .first();
+  await card.scrollIntoViewIfNeeded();
   await card.evaluate((node) => {
     const button = document.createElement("button");
     button.type = "button";

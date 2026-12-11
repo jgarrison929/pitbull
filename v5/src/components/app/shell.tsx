@@ -11,8 +11,9 @@ import { LocalTime } from "@/components/app/local-time";
 import { NavLink } from "@/components/app/nav-link";
 import { ThemeSwitch } from "@/components/app/theme-switch";
 import { idx } from "@/lib/ev";
+import { showsCostIndexes, showsStatusRiskBadge } from "@/lib/role-fit";
 import { cn } from "@/lib/utils";
-import { getPortfolio } from "@/server/data";
+import { getPortfolio, getTodayPlanLabelsByJob } from "@/server/data";
 import { requireUser } from "@/server/session";
 import { getTheme } from "@/server/theme";
 import { resetDemo, signOut } from "@/app/login/actions";
@@ -37,7 +38,7 @@ function Brand({ className }: { className?: string }) {
       href="/app"
       aria-label="Pitbull home"
       className={cn(
-        "grid size-8 place-items-center rounded-md bg-brand text-sm font-bold text-brand-foreground",
+        "grid size-8 shrink-0 place-items-center rounded-md bg-brand text-sm font-bold text-brand-foreground max-[640px]:size-[44px]",
         className,
       )}
     >
@@ -67,6 +68,7 @@ export function AppShell({
               href={href}
               label={label}
               exact={exact}
+              iconOnly
               className="grid size-9 place-items-center rounded-md text-chrome-foreground hover:bg-chrome-hover hover:text-chrome-emphasis"
               activeClassName="bg-chrome-active text-chrome-emphasis"
             >
@@ -100,7 +102,7 @@ export function AppShell({
           <JobStrip />
         </Suspense>
         <div className="flex min-h-0 min-w-0 max-w-full flex-1">
-          <main className="flex min-w-0 max-w-full flex-1 flex-col gap-5 px-4 pt-4 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:p-6">
+          <main className="flex min-w-0 max-w-full flex-1 flex-col gap-5 px-4 pt-4 pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] max-[359px]:pt-2 md:p-6">
             {children}
           </main>
         </div>
@@ -118,8 +120,8 @@ export function AppShell({
             href={href}
             label={label}
             exact={exact}
-            className="flex flex-1 flex-col items-center gap-0.5 py-2 text-[11px] text-muted-foreground"
-            activeClassName="text-foreground"
+            className="tap-target flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-label text-muted-foreground"
+            activeClassName="text-brand"
           >
             <Icon className="size-5" />
             {label}
@@ -132,16 +134,20 @@ export function AppShell({
 
 async function CompanyBadge() {
   const user = await requireUser();
+  // Wrap — truncate + title fails the strict own-text scan (titles don't count).
   return (
     <div className="flex min-w-0 items-center gap-2 text-sm">
       <a
         href="/app"
         data-testid="company-name"
-        className="min-w-0 truncate rounded-sm font-medium underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="min-w-0 rounded-sm font-medium text-pretty break-words whitespace-normal underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         {user.companyName}
       </a>
-      <span className="hidden rounded bg-brand/25 px-1.5 py-0.5 text-[11px] font-medium sm:inline">
+      <span
+        data-text="label"
+        className="hidden shrink-0 rounded bg-brand/25 px-1.5 py-0.5 text-label font-medium sm:inline"
+      >
         Demo sandbox
       </span>
     </div>
@@ -154,10 +160,10 @@ async function UserMenu() {
   return (
     <details className="group relative">
       <summary
-        className="flex cursor-pointer list-none items-center gap-2 rounded-md px-2 py-1 text-sm hover:bg-muted [&::-webkit-details-marker]:hidden"
+        className="flex shrink-0 cursor-pointer list-none items-center gap-2 rounded-md px-2 py-1 text-sm hover:bg-muted max-[640px]:min-h-11 max-[640px]:min-w-11 [&::-webkit-details-marker]:hidden"
         data-testid="user-menu"
       >
-        <span className="grid size-7 place-items-center rounded-full bg-muted text-xs font-medium">
+        <span className="grid size-7 place-items-center rounded-full bg-muted text-xs font-medium max-[640px]:text-sm">
           {user.name
             .split(" ")
             .map((p) => p[0])
@@ -186,13 +192,17 @@ async function UserMenu() {
         </div>
         <ThemeSwitch current={theme} />
         <div className="mt-3 flex flex-col gap-1">
-          <a href="/login" className="rounded-md px-2 py-1.5 hover:bg-muted">
+          <a
+            href="/login"
+            aria-label="Switch role"
+            className="flex min-h-11 items-center rounded-md px-2 py-1.5 hover:bg-muted"
+          >
             Switch role
           </a>
           <form action={resetDemo}>
             <button
               type="submit"
-              className="w-full rounded-md px-2 py-1.5 text-left hover:bg-muted"
+              className="flex min-h-11 w-full items-center rounded-md px-2 py-1.5 text-left hover:bg-muted"
             >
               Reset demo
             </button>
@@ -200,7 +210,7 @@ async function UserMenu() {
           <form action={signOut}>
             <button
               type="submit"
-              className="w-full rounded-md px-2 py-1.5 text-left hover:bg-muted"
+              className="flex min-h-11 w-full items-center rounded-md px-2 py-1.5 text-left hover:bg-muted"
             >
               Sign out
             </button>
@@ -217,53 +227,109 @@ async function JobStrip() {
   // Wrap + max-w-full (not overflow-x scroll): shrink-0 pills in a row were the
   // 422 px sideways spill at 390 — document grew and clipped SR-99 off the edge.
   // Spec 5.0.4-0: every visible job-strip child.right ≤ clientWidth.
+  // Strict scan: no truncate/ellipsis — wrap labels; short CPI/SPI like the table.
+  // Foreman keeps the strip: the job pill carries Report due / Reported / No plan today.
+  const costIndexes = showsCostIndexes(user.role);
+  const statusBadge = showsStatusRiskBadge(user.role);
+  const todayLabels =
+    user.role === "foreman"
+      ? await getTodayPlanLabelsByJob(user.companyId)
+      : null;
+  const spelledJobId = costIndexes
+    ? jobs.find((p) => !p.estimateDraft)?.job.id
+    : undefined;
   return (
     <nav
       aria-label="Jobs"
       data-testid="job-strip"
-      className="flex min-w-0 max-w-full flex-wrap gap-2 border-b px-4 py-2"
+      className="flex min-w-0 max-w-full flex-wrap gap-2 border-b px-4 py-2 max-sm:gap-1 max-sm:py-1"
     >
-      {jobs.map((p) => (
-        <NavLink
-          key={p.job.id}
-          href={`/app/jobs/${p.job.number}`}
-          label={p.job.name}
-          className="flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-lg border px-3 py-1.5 text-xs text-muted-foreground hover:border-foreground/30 sm:gap-3"
-          activeClassName="border-foreground bg-muted/50 text-foreground"
-        >
-          <span className="min-w-0 flex-1 overflow-hidden">
-            <span className="block truncate font-medium text-foreground">
-              {p.job.shortName}{" "}
-              <span className="font-normal text-muted-foreground">
-                {p.job.number}
+      {jobs.map((p) => {
+        const foremanLabel = todayLabels?.get(p.job.id) ?? "No plan today";
+        const shortIndexes = `CPI ${idx(p.cpi)} · SPI ${idx(p.spi)}`;
+        // The spelled line is the first "CPI" on the page (plain-words check),
+        // including at 320. The short form sits under it only at that width.
+        const meta = p.estimateDraft
+          ? "Estimate draft"
+          : costIndexes
+            ? p.job.id === spelledJobId
+              ? "spelled"
+              : shortIndexes
+            : user.role === "foreman"
+              ? foremanLabel
+              : null;
+        return (
+          <NavLink
+            key={p.job.id}
+            href={`/app/jobs/${p.job.number}`}
+            label={p.job.name}
+            className={cn(
+              "flex min-w-0 max-w-full flex-wrap items-center gap-2 rounded-lg border px-3 py-1.5 text-xs text-muted-foreground hover:border-foreground/30 max-sm:min-h-11 max-sm:text-sm sm:gap-3",
+              // 320px: the spelled CPI line wraps inside the pill. A stacked
+              // badge plus a second short-index line pushed the first next
+              // step past 568.
+              meta === "spelled" && "max-[359px]:w-full",
+            )}
+            activeClassName="border-foreground bg-muted/50 text-foreground"
+          >
+            <span className="min-w-0 flex-1">
+              <span
+                className="block font-medium text-pretty break-words whitespace-normal text-foreground"
+                data-testid="job-strip-label"
+              >
+                {p.job.shortName}{" "}
+                <span className="font-normal text-muted-foreground">
+                  {p.job.number}
+                </span>
               </span>
+              {meta ? (
+                <span
+                  className={cn(
+                    "block text-pretty break-words whitespace-normal tabular-nums",
+                    // Short "CPI 0.96 · SPI …" on the other pills is a second
+                    // line at 320. The spelled line above is the first CPI.
+                    meta !== "spelled" &&
+                      costIndexes &&
+                      !p.estimateDraft &&
+                      "max-[359px]:hidden",
+                  )}
+                  data-testid={
+                    p.estimateDraft
+                      ? "strip-estimate-draft"
+                      : user.role === "foreman"
+                        ? "strip-plan-state"
+                        : "strip-cost-indexes"
+                  }
+                >
+                  {meta === "spelled" ? (
+                    <span className="block">
+                      Cost performance (CPI) {idx(p.cpi)} · Schedule
+                      performance (SPI) {idx(p.spi)}
+                    </span>
+                  ) : (
+                    meta
+                  )}
+                </span>
+              ) : null}
             </span>
-            <span
-              className="block truncate tabular-nums"
-              data-testid={
-                p.estimateDraft ? "strip-estimate-draft" : undefined
-              }
-            >
-              {p.estimateDraft
-                ? "Estimate draft"
-                : `CPI ${idx(p.cpi)} · SPI ${idx(p.spi)}`}
-            </span>
-          </span>
-          {p.estimateDraft ? (
-            <span
-              className="inline-flex shrink-0 items-center rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
-              data-status="draft"
-            >
-              Draft
-            </span>
-          ) : (
-            <StatusPill
-              value={p.status!}
-              varianceCents={p.costVarianceCents}
-            />
-          )}
-        </NavLink>
-      ))}
+            {p.estimateDraft ? (
+              <span
+                className="inline-flex shrink-0 items-center rounded-full bg-muted px-2 py-0.5 text-body font-medium text-muted-foreground"
+                data-status="draft"
+              >
+                Draft
+              </span>
+            ) : statusBadge ? (
+              <span className="max-[359px]:hidden">
+                <StatusPill
+                  value={p.status!}
+                  varianceCents={p.costVarianceCents}
+                />
+              </span>
+            ) : null}
+          </NavLink>
+        );
+      })}
     </nav>
   );
 }

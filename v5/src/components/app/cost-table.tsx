@@ -1,7 +1,6 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import Link from "next/link";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { ValueSet, WbsMoney } from "@/lib/budget";
 import {
@@ -17,10 +16,11 @@ import {
   pendingInstalledQtyMilli,
   qty,
   rollup,
+  usdCents,
   usdShort,
 } from "@/lib/ev";
 import { cn } from "@/lib/utils";
-import { Money, Progress, StatusIndex } from "./format";
+import { Figure, Money, Progress, StatusIndex } from "./format";
 import { DerivationText, TreeToggleIcon } from "./ui-glyphs";
 import { varianceStatus } from "@/lib/status";
 
@@ -36,6 +36,11 @@ export type WbsNode = {
   line?: CostLine;
   /** Precomputed on the server; summaries carry their leaves' sums. */
   money: WbsMoney;
+  /**
+   * Locked actual labor MH in milli-MH. Leaves only.
+   * Same integer the cost-item page shows as `actualMhMilli`.
+   */
+  actualMhMilli?: number;
 };
 
 const VALUE_SETS: Record<ValueSet, { label: string; title: string }> = {
@@ -52,6 +57,14 @@ const VALUE_SETS: Record<ValueSet, { label: string; title: string }> = {
 
 const centsOf = (m: WbsMoney, set: ValueSet) => m[`${set}Cents`];
 
+function branchDomId(variant: "desktop" | "phone", id: string) {
+  return `cost-tree-${variant}-${id}`;
+}
+
+function treeToggleName(n: WbsNode, expanded: boolean) {
+  return `${expanded ? "Collapse" : "Expand"} ${n.code} ${n.description}`;
+}
+
 function rowData(n: WbsNode) {
   return {
     "data-id": n.id,
@@ -61,6 +74,9 @@ function rowData(n: WbsNode) {
     "data-ce-cents": n.money.ceCents,
     "data-mh-milli": n.money.mhMilli,
     "data-qty": n.money.qtyMilli ?? "",
+    ...(n.isLeaf
+      ? { "data-actual-mh-milli": n.actualMhMilli ?? 0 }
+      : {}),
   };
 }
 
@@ -75,10 +91,13 @@ function BudgetCell({
   exact?: boolean;
 }) {
   return (
-    <div className="text-right">
+    <div className="text-right md:whitespace-nowrap">
       <Money cents={centsOf(money, set)} exact={exact} />
       {money.mhMilli > 0 ? (
-        <div className="text-xs tabular-nums text-muted-foreground">
+        <div
+          data-text="label"
+          className="text-label tabular-nums text-muted-foreground"
+        >
           {mh(money.mhMilli)} MH
         </div>
       ) : null}
@@ -89,14 +108,6 @@ function BudgetCell({
 const hot = (l: CostLine) =>
   varianceStatus(l.cpi, l.varianceCents) === "at-risk";
 
-/** Exact dollars for approval-pending (not usdShort's $2K rounding). */
-function usdExact(cents: number) {
-  return (cents / 100).toLocaleString("en-US", {
-    style: "currency",
-    currency: "USD",
-  });
-}
-
 /** Claimed installed drives the number; live above that is pending until lock. */
 function InstalledCell({ l }: { l: CostLine }) {
   const pending = pendingInstalledQtyMilli(l);
@@ -105,7 +116,7 @@ function InstalledCell({ l }: { l: CostLine }) {
   const shown =
     l.evMethod === "units" ? l.claimedInstalledQtyMilli : l.installedQtyMilli;
   return (
-    <div className="text-right text-xs tabular-nums text-muted-foreground">
+    <div className="text-right text-label tabular-nums text-muted-foreground">
       <div>
         {qty(shown)} / {qty(l.budgetQtyMilli)} {l.unit}
       </div>
@@ -116,9 +127,14 @@ function InstalledCell({ l }: { l: CostLine }) {
           data-cents={approvalCents}
         >
           +{qty(approvalQty)} {l.unit}
-          {approvalCents > 0
-            ? ` · ${usdExact(approvalCents)} pending`
-            : " pending approval"}
+          {approvalCents > 0 ? (
+            <>
+              {" · "}
+              <Money cents={approvalCents} exact /> pending
+            </>
+          ) : (
+            " pending approval"
+          )}
         </div>
       ) : null}
       {pending > 0 && (
@@ -141,6 +157,17 @@ function InstalledCell({ l }: { l: CostLine }) {
         <div data-testid={`earned-mh-${l.code}`}>{mh(l.earnedMhMilli)} MH earned</div>
       )}
     </div>
+  );
+}
+
+function MetricDash() {
+  return (
+    <span
+      className="text-muted-foreground tabular-nums"
+      data-testid="metric-dash"
+    >
+      —
+    </span>
   );
 }
 
@@ -179,13 +206,15 @@ function categoryRowProps(n: WbsNode, category: CostCategory | null) {
   return { "data-category-cents": categoryCents(n.money.ce, category) };
 }
 
-function MetricDash() {
+/** Static dollars and cents. Phone Money is a compact toggle; this drill-down figure stays exact. */
+function CategoryAmount({ cents }: { cents: number }) {
   return (
     <span
-      className="text-muted-foreground tabular-nums"
-      data-testid="metric-dash"
+      data-testid="category-amount"
+      className="whitespace-nowrap tabular-nums"
+      data-cents={cents}
     >
-      —
+      {usdCents(cents)}
     </span>
   );
 }
@@ -200,6 +229,7 @@ export function CostTable({
   defaultValueSet,
   estimateDraft = false,
   jobNumber,
+  showCostIndexes = true,
   category = null,
 }: {
   /** Full WBS ordered by path (summaries + leaves). Leaf EV lives on node.line. */
@@ -210,6 +240,8 @@ export function CostTable({
   estimateDraft?: boolean;
   /** When set, leaf cost codes link to the cost-item drill-down. */
   jobNumber?: string;
+  /** Foreman: hide CPI / variance columns and labels (5.0.4-b). */
+  showCostIndexes?: boolean;
   /** Current-estimate category from `?category=`. Null shows the whole tree. */
   category?: CostCategory | null;
 }) {
@@ -226,9 +258,7 @@ export function CostTable({
   const [valueSet, setValueSet] = useState(defaultValueSet);
   const [q, setQ] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
-  const categoryTotal = category
-    ? categoryCents(jobMoney.ce, category)
-    : 0;
+  const categoryTotal = category ? categoryCents(jobMoney.ce, category) : 0;
   const clearHref = jobNumber
     ? `/app/jobs/${jobNumber}#cost-codes`
     : "#cost-codes";
@@ -270,11 +300,13 @@ export function CostTable({
     });
   }
 
+  const showTree = visible.length > 0 || !category;
+
   return (
     <div data-testid="cost-table">
       {category ? (
         <div
-          className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-md border bg-muted px-3 py-2 text-sm"
+          className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 rounded-md border bg-muted px-3 py-2 text-sm max-[640px]:text-body"
           data-testid="cost-category-filter"
           data-category={category}
         >
@@ -288,13 +320,13 @@ export function CostTable({
             {usdShort(categoryTotal)}. Earned, actual, and CPI are the whole
             cost code, not this category.
           </p>
-          <Link
+          <a
             href={clearHref}
-            className="shrink-0 font-medium underline underline-offset-2 hover:no-underline"
+            className="tap-target shrink-0 font-medium underline underline-offset-2 hover:no-underline"
             data-testid="cost-category-clear"
           >
             Clear filter
-          </Link>
+          </a>
         </div>
       ) : null}
       <div className="mb-3 flex flex-wrap items-center gap-2 px-1">
@@ -303,18 +335,21 @@ export function CostTable({
           value={q}
           onChange={(e) => setQ(e.target.value)}
           placeholder="Filter cost codes…"
-          className="w-full max-w-sm rounded-md border bg-background px-3 py-1.5 text-sm"
+          className="w-full max-w-sm rounded-md border bg-background px-3 py-2 text-body"
           data-testid="cost-tree-filter"
           aria-label="Filter cost codes"
         />
-        <span className="text-xs text-muted-foreground tabular-nums">
+        <span
+          data-text="label"
+          className="text-label text-muted-foreground tabular-nums"
+        >
           {visible.length} shown
         </span>
         {category ? null : (
         <div
           role="radiogroup"
           aria-label="Budget column shows"
-          className="ml-auto flex overflow-hidden rounded-md border text-xs"
+          className="ml-auto flex overflow-hidden rounded-md border text-label"
           data-testid="value-set"
           data-set={valueSet}
         >
@@ -327,7 +362,7 @@ export function CostTable({
               title={VALUE_SETS[set].title}
               onClick={() => setValueSet(set)}
               className={cn(
-                "px-2.5 py-1 text-muted-foreground",
+                "tap-target px-3 text-muted-foreground",
                 valueSet === set && "bg-muted font-medium text-foreground",
               )}
               data-testid={`value-set-${set}`}
@@ -338,32 +373,32 @@ export function CostTable({
         </div>
         )}
       </div>
-      {/*
-        Desktop grid min-width is ~47rem. Below lg the assistant rail is gone
-        and at 768–820px that grid was expanding document scrollWidth (~25–80px).
-        Scroll the tree inside the card; job total stays full width below. (#671)
-      */}
       {category && visible.length === 0 ? (
         <p
-          className="px-1 py-4 text-sm text-muted-foreground"
+          className="px-1 py-4 text-sm text-muted-foreground max-[640px]:text-body"
           data-testid="cost-category-empty"
         >
           No cost codes have {COST_CATEGORY_LABEL[category].toLowerCase()} on
           the current estimate.
         </p>
       ) : null}
+      {/*
+        Desktop grid min-width is ~56rem (5.0.4-c). Below lg the assistant rail
+        is gone; scroll the tree inside the card so the page does not grow. (#671)
+      */}
       <div className="hidden min-w-0 md:block">
-        <div className="overflow-x-auto">
-          {visible.length > 0 || !category ? (
-            <VirtualTreeDesktop
-              rows={visible}
-              onToggle={toggle}
-              collapsed={collapsed}
-              valueSet={valueSet}
-              estimateDraft={estimateDraft}
-              jobNumber={jobNumber}
-              category={category}
-            />
+        <div className="overflow-x-auto" tabIndex={0}>
+          {showTree ? (
+          <VirtualTreeDesktop
+            rows={visible}
+            onToggle={toggle}
+            collapsed={collapsed}
+            valueSet={valueSet}
+            estimateDraft={estimateDraft}
+            jobNumber={jobNumber}
+            showCostIndexes={showCostIndexes}
+            category={category}
+          />
           ) : null}
         </div>
         <div
@@ -385,19 +420,19 @@ export function CostTable({
                 <Money cents={categoryTotal} exact />
               </span>
             ) : (
-              (Object.keys(VALUE_SETS) as ValueSet[]).map((set) => (
-                <span key={set} data-testid={`cost-total-${set}`}>
-                  <span className="mr-1 text-xs font-normal text-muted-foreground">
-                    {VALUE_SETS[set].label}
-                  </span>
-                  {/* Draft: CE is real; OB/CB stay — until Approve (never $0). */}
-                  {estimateDraft && set !== "ce" ? (
-                    <MetricDash />
-                  ) : (
-                    <Money cents={centsOf(jobMoney, set)} />
-                  )}
+            (Object.keys(VALUE_SETS) as ValueSet[]).map((set) => (
+              <span key={set} data-testid={`cost-total-${set}`}>
+                <span className="mr-1 text-xs font-normal text-muted-foreground">
+                  {VALUE_SETS[set].label}
                 </span>
-              ))
+                {/* Draft: CE is real; OB/CB stay — until Approve (never $0). */}
+                {estimateDraft && set !== "ce" ? (
+                  <MetricDash />
+                ) : (
+                  <Money cents={centsOf(jobMoney, set)} />
+                )}
+              </span>
+            ))
             )}
             <span>
               <span className="mr-1 text-xs font-normal text-muted-foreground">
@@ -423,39 +458,54 @@ export function CostTable({
               </span>
               {estimateDraft ? <MetricDash /> : <Money cents={t.etcCents} />}
             </span>
-            {estimateDraft ? (
-              <MetricDash />
-            ) : (
-              <StatusIndex index={t.cpi} varianceCents={t.costVarianceCents} />
-            )}
+            {showCostIndexes ? (
+              estimateDraft ? (
+                <MetricDash />
+              ) : (
+                <StatusIndex
+                  index={t.cpi}
+                  varianceCents={t.costVarianceCents}
+                  statusWord
+                />
+              )
+            ) : null}
           </span>
         </div>
       </div>
       <div className="md:hidden" data-testid="cost-list">
-        {visible.length > 0 || !category ? (
-          <VirtualTreeMobile
-            rows={visible}
-            onToggle={toggle}
-            collapsed={collapsed}
-            valueSet={valueSet}
-            estimateDraft={estimateDraft}
-            jobNumber={jobNumber}
-            category={category}
-          />
+        {showTree ? (
+        <VirtualTreeMobile
+          rows={visible}
+          onToggle={toggle}
+          collapsed={collapsed}
+          valueSet={valueSet}
+          estimateDraft={estimateDraft}
+          jobNumber={jobNumber}
+          showCostIndexes={showCostIndexes}
+          category={category}
+        />
         ) : null}
-        <div className="flex items-center justify-between border-t py-3 text-sm font-medium">
-          {category ? (
-            <>
-              <span>{COST_CATEGORY_LABEL[category]}</span>
-              <Money cents={categoryTotal} exact />
-            </>
-          ) : (
-            <>
-              <span>
-                Job total
-                {estimateDraft ? null : ` · ${pct(t.percent)}`}
-              </span>
-              <span>
+        <div
+          data-card
+          className="flex flex-wrap items-baseline justify-between gap-2 border-t py-3"
+        >
+          <div className="min-w-0">
+            <div
+              data-text="label"
+              className="text-label font-medium text-muted-foreground"
+            >
+              Job total · EAC
+            </div>
+            <Figure variant="primary" className="mt-0.5 block">
+              {estimateDraft ? <MetricDash /> : <Money cents={t.eacCents} />}
+            </Figure>
+          </div>
+          <div className="flex flex-wrap items-baseline gap-x-3">
+            {estimateDraft ? null : (
+              <Figure variant="secondary">{pct(t.percent)} complete</Figure>
+            )}
+            {showCostIndexes ? (
+              <Figure variant="secondary">
                 CPI{" "}
                 {estimateDraft ? (
                   <MetricDash />
@@ -463,11 +513,12 @@ export function CostTable({
                   <StatusIndex
                     index={t.cpi}
                     varianceCents={t.costVarianceCents}
+                    statusWord
                   />
                 )}
-              </span>
-            </>
-          )}
+              </Figure>
+            ) : null}
+          </div>
         </div>
       </div>
     </div>
@@ -481,16 +532,20 @@ function CostCodeLabel({
   n: WbsNode;
   jobNumber?: string;
 }) {
-  const codeClass = "mr-2 font-mono text-xs text-muted-foreground";
+  const codeClass =
+    "mr-2 font-mono text-label text-muted-foreground";
   if (n.isLeaf && jobNumber) {
     return (
-      <Link
+      <a
         href={`/app/jobs/${jobNumber}/cost-items/${encodeURIComponent(n.code)}`}
-        className={cn(codeClass, "hover:underline hover:text-foreground")}
+        className={cn(
+          codeClass,
+          "tap-target inline-flex items-center hover:underline hover:text-foreground",
+        )}
         data-testid={`cost-code-link-${n.code}`}
       >
         {n.code}
-      </Link>
+      </a>
     );
   }
   return <span className={codeClass}>{n.code}</span>;
@@ -503,6 +558,7 @@ function VirtualTreeDesktop({
   valueSet,
   estimateDraft,
   jobNumber,
+  showCostIndexes,
   category,
 }: {
   rows: WbsNode[];
@@ -511,6 +567,7 @@ function VirtualTreeDesktop({
   valueSet: ValueSet;
   estimateDraft: boolean;
   jobNumber?: string;
+  showCostIndexes: boolean;
   category: CostCategory | null;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
@@ -522,14 +579,29 @@ function VirtualTreeDesktop({
     measureElement: (el) => el.getBoundingClientRect().height,
     overscan: 12,
   });
+  // 5.0.4-c type scale: exact $665,000.00 needs ~9rem cols — avoid "Actu" / "$665,000.(".
+  // Role-fit omits the CPI column for the foreman.
+  // Exact dollars ("$2,025,400.00") need a 9rem floor. These class strings
+  // stay whole so Tailwind emits them. The tree scrolls sideways in the card.
+  // The row list is overflow-x hidden, so this box has to be at least as wide
+  // as the column floors plus gaps. 52rem was short of that (860px of columns
+  // in an 832px box), which clipped the foreman's last dollars.
+  const cols = showCostIndexes
+    ? "grid-cols-[minmax(12rem,1.6fr)_minmax(5.5rem,0.6fr)_minmax(5rem,0.55fr)_minmax(9rem,1fr)_minmax(9rem,1fr)_minmax(9rem,1fr)_minmax(7.5rem,0.8fr)]"
+    : "grid-cols-[minmax(12rem,1.6fr)_minmax(5.5rem,0.6fr)_minmax(5rem,0.55fr)_minmax(9rem,1fr)_minmax(9rem,1fr)_minmax(9rem,1fr)]";
   return (
-    <div className="min-w-[47rem]">
-      <div className="grid grid-cols-[minmax(9rem,1.6fr)_6.5rem_7rem_7.5rem_7.5rem_7.5rem_7.5rem] gap-x-3 border-b px-2 pb-2 text-xs font-medium text-muted-foreground">
-        <div>Cost code</div>
-        <div className="whitespace-nowrap text-right">Installed</div>
-        <div className="whitespace-nowrap text-right">% complete</div>
+    <div className={showCostIndexes ? "min-w-[64rem]" : "min-w-[56rem]"}>
+      <div
+        className={cn(
+          "grid gap-x-3 border-b px-2 pb-2 text-body font-medium text-muted-foreground",
+          cols,
+        )}
+      >
+        <div className="break-words">Cost code</div>
+        <div className="break-words text-right">Installed</div>
+        <div className="break-words text-right">% complete</div>
         <div
-          className="text-right"
+          className="break-words text-right"
           title={
             category
               ? `Current estimate ${COST_CATEGORY_LABEL[category].toLowerCase()} on this cost code`
@@ -538,13 +610,16 @@ function VirtualTreeDesktop({
         >
           {category ? COST_CATEGORY_LABEL[category] : VALUE_SETS[valueSet].label}
         </div>
-        <div className="text-right">Earned</div>
-        <div className="text-right">Actual</div>
-        <div className="whitespace-nowrap text-right">CPI · variance</div>
+        <div className="min-w-[9rem] whitespace-nowrap text-right">Earned</div>
+        <div className="min-w-[9rem] whitespace-nowrap text-right">Actual</div>
+        {showCostIndexes ? (
+          <div className="break-words text-right">CPI · variance</div>
+        ) : null}
       </div>
       <div
         ref={parentRef}
         className="h-[min(32rem,70vh)] overflow-y-auto overflow-x-hidden"
+        tabIndex={0}
         data-testid="cost-tree-scroll"
       >
         <div
@@ -563,8 +638,13 @@ function VirtualTreeDesktop({
                 ref={virtualizer.measureElement}
                 data-index={v.index}
                 className={cn(
-                  "absolute left-0 grid w-full grid-cols-[minmax(9rem,1.6fr)_6.5rem_7rem_7.5rem_7.5rem_7.5rem_7.5rem] items-start gap-x-3 border-b px-2 py-1.5 text-sm",
-                  l && !estimateDraft && hot(l) && "bg-negative-soft/60",
+                  "absolute left-0 grid w-full items-start gap-x-3 border-b px-2 py-1.5 text-sm",
+                  cols,
+                  l &&
+                    !estimateDraft &&
+                    showCostIndexes &&
+                    hot(l) &&
+                    "bg-negative-soft/60",
                 )}
                 style={{
                   transform: `translateY(${v.start}px)`,
@@ -572,17 +652,20 @@ function VirtualTreeDesktop({
                 data-testid="cost-tree-row"
                 {...rowData(n)}
                 {...categoryRowProps(n, category)}
+                id={n.isLeaf ? undefined : branchDomId("desktop", n.id)}
               >
                 <div
-                  className="min-w-0"
+                  className="min-w-0 break-words whitespace-normal"
                   style={{ paddingLeft: n.depth * 12 }}
                 >
                   {!n.isLeaf ? (
                     <button
                       type="button"
-                      className="mr-1 inline-flex items-center text-xs text-muted-foreground"
+                      className="mr-1 inline-flex size-6 items-center justify-center text-body text-muted-foreground"
                       onClick={() => onToggle(n.id)}
                       aria-expanded={!collapsed.has(n.id)}
+                      aria-controls={branchDomId("desktop", n.id)}
+                      aria-label={treeToggleName(n, !collapsed.has(n.id))}
                     >
                       <TreeToggleIcon expanded={!collapsed.has(n.id)} />
                     </button>
@@ -590,7 +673,7 @@ function VirtualTreeDesktop({
                   <CostCodeLabel n={n} jobNumber={jobNumber} />
                   <span
                     className={cn(
-                      "font-medium",
+                      "font-medium break-words whitespace-normal",
                       !n.isLeaf && "text-muted-foreground",
                     )}
                   >
@@ -637,37 +720,42 @@ function VirtualTreeDesktop({
                         </>
                       )}
                     </div>
-                    <BudgetFigure
-                      n={n}
-                      valueSet={valueSet}
-                      category={category}
-                      estimateDraft={estimateDraft}
-                      exact
-                    />
-                    <div className="text-right">
+                    <div className="min-w-[9rem] whitespace-nowrap text-right tabular-nums">
+                      <BudgetFigure
+                        n={n}
+                        valueSet={valueSet}
+                        category={category}
+                        estimateDraft={estimateDraft}
+                        exact
+                      />
+                    </div>
+                    <div className="min-w-[9rem] whitespace-nowrap text-right tabular-nums">
                       {estimateDraft ? (
                         <MetricDash />
                       ) : (
                         <Money cents={l.earnedCents} exact />
                       )}
                     </div>
-                    <div className="text-right">
+                    <div className="min-w-[9rem] whitespace-nowrap text-right tabular-nums">
                       {estimateDraft ? (
                         <MetricDash />
                       ) : (
                         <Money cents={l.actualCents} exact />
                       )}
                     </div>
-                    <div className="text-right">
-                      {estimateDraft ? (
-                        <MetricDash />
-                      ) : (
-                        <StatusIndex
-                          index={l.cpi}
-                          varianceCents={l.varianceCents}
-                        />
-                      )}
-                    </div>
+                    {showCostIndexes ? (
+                      <div className="text-right">
+                        {estimateDraft ? (
+                          <MetricDash />
+                        ) : (
+                          <StatusIndex
+                            index={l.cpi}
+                            varianceCents={l.varianceCents}
+                            statusWord
+                          />
+                        )}
+                      </div>
+                    ) : null}
                   </>
                 ) : (
                   <>
@@ -679,7 +767,9 @@ function VirtualTreeDesktop({
                       estimateDraft={estimateDraft}
                       exact={Boolean(category)}
                     />
-                    <div className="col-span-3" />
+                    <div
+                      className={showCostIndexes ? "col-span-3" : "col-span-2"}
+                    />
                   </>
                 )}
               </div>
@@ -698,6 +788,7 @@ function VirtualTreeMobile({
   valueSet,
   estimateDraft,
   jobNumber,
+  showCostIndexes,
   category,
 }: {
   rows: WbsNode[];
@@ -706,13 +797,14 @@ function VirtualTreeMobile({
   valueSet: ValueSet;
   estimateDraft: boolean;
   jobNumber?: string;
+  showCostIndexes: boolean;
   category: CostCategory | null;
 }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 88,
+    estimateSize: () => 112,
     measureElement: (el) => el.getBoundingClientRect().height,
     overscan: 8,
   });
@@ -720,6 +812,7 @@ function VirtualTreeMobile({
     <div
       ref={parentRef}
       className="h-[min(28rem,65vh)] overflow-auto"
+      tabIndex={0}
       data-testid="cost-tree-scroll-mobile"
     >
       <div
@@ -731,14 +824,20 @@ function VirtualTreeMobile({
         {virtualizer.getVirtualItems().map((v) => {
           const n = rows[v.index]!;
           const l = n.line;
+          const showDashBudget = estimateDraft && valueSet !== "ce";
           return (
             <div
               key={n.id}
               ref={virtualizer.measureElement}
               data-index={v.index}
+              data-card
               className={cn(
-                "absolute left-0 w-full border-b py-2",
-                l && !estimateDraft && hot(l) && "bg-negative-soft/60",
+                "absolute left-0 w-full border-b px-2 py-3",
+                l &&
+                  !estimateDraft &&
+                  showCostIndexes &&
+                  hot(l) &&
+                  "bg-negative-soft/60",
               )}
               style={{
                 transform: `translateY(${v.start}px)`,
@@ -747,104 +846,224 @@ function VirtualTreeMobile({
               data-testid="cost-tree-row"
               {...rowData(n)}
               {...categoryRowProps(n, category)}
+              id={n.isLeaf ? undefined : branchDomId("phone", n.id)}
             >
-              <div className="flex items-baseline justify-between gap-2 pr-2">
-                <div className="min-w-0">
-                  {!n.isLeaf ? (
-                    <button
-                      type="button"
-                      className="mr-1 inline-flex items-center text-xs"
-                      onClick={() => onToggle(n.id)}
-                      aria-expanded={!collapsed.has(n.id)}
-                    >
-                      <TreeToggleIcon expanded={!collapsed.has(n.id)} />
-                    </button>
-                  ) : null}
-                  <CostCodeLabel n={n} jobNumber={jobNumber} />
-                  <span className="font-medium">{n.description}</span>
-                </div>
-                {l ? (
-                  estimateDraft ? (
-                    <MetricDash />
-                  ) : (
-                    <StatusIndex
-                      index={l.cpi}
-                      varianceCents={l.varianceCents}
-                    />
-                  )
+              <div className="flex min-w-0 items-start gap-2 pr-1">
+                {!n.isLeaf ? (
+                  <button
+                    type="button"
+                    className="tap-target inline-flex shrink-0 items-center justify-center text-body text-muted-foreground"
+                    onClick={() => onToggle(n.id)}
+                    aria-expanded={!collapsed.has(n.id)}
+                    aria-controls={branchDomId("phone", n.id)}
+                    aria-label={treeToggleName(n, !collapsed.has(n.id))}
+                  >
+                    <TreeToggleIcon expanded={!collapsed.has(n.id)} />
+                  </button>
                 ) : null}
-              </div>
-              {l ? (
-                <div className="mt-1 grid grid-cols-3 gap-2 pr-2 text-xs">
-                  <div>
-                    <div className="text-muted-foreground">Earned</div>
-                    {estimateDraft ? (
-                      <MetricDash />
-                    ) : (
-                      <Money cents={l.earnedCents} exact />
-                    )}
-                  </div>
-                  <div>
-                    <div className="text-muted-foreground">Actual</div>
-                    {estimateDraft ? (
-                      <MetricDash />
-                    ) : (
-                      <Money cents={l.actualCents} exact />
-                    )}
-                  </div>
-                  <div className="text-right">
-                    <div className="text-muted-foreground">
-                      {category
-                        ? COST_CATEGORY_LABEL[category]
-                        : VALUE_SETS[valueSet].label}
-                    </div>
-                    <BudgetFigure
-                      n={n}
-                      valueSet={valueSet}
-                      category={category}
-                      estimateDraft={estimateDraft}
-                      exact
-                    />
-                  </div>
-                  {!estimateDraft &&
-                  ((l.approvalPendingQtyMilli ?? 0) > 0 ||
-                    (l.approvalPendingCents ?? 0) > 0) ? (
-                    <div
-                      className="col-span-3 text-caution"
-                      data-testid={`approval-pending-${l.code}`}
-                      data-cents={l.approvalPendingCents ?? 0}
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <CostCodeLabel n={n} jobNumber={jobNumber} />
+                    <span
+                      className="min-w-0 text-body font-medium whitespace-normal"
+                      data-figure="detail"
                     >
-                      +{qty(l.approvalPendingQtyMilli ?? 0)} {l.unit}
-                      {(l.approvalPendingCents ?? 0) > 0
-                        ? ` · ${usdExact(l.approvalPendingCents!)} pending`
-                        : " pending approval"}
-                    </div>
-                  ) : null}
-                  {!estimateDraft && pendingInstalledQtyMilli(l) > 0 && (
-                    <div
-                      className="col-span-3 text-caution"
-                      data-testid={`pending-${l.code}`}
-                    >
-                      +{qty(pendingInstalledQtyMilli(l))} {l.unit} pending lock
-                    </div>
+                      {n.description}
+                    </span>
+                  </div>
+                  {l ? (
+                    <>
+                      <div
+                        data-text="label"
+                        className="mt-1 text-label text-muted-foreground"
+                      >
+                        {category ? COST_CATEGORY_LABEL[category] : "EAC"}
+                      </div>
+                      <Figure variant="primary" className="mt-0.5 block">
+                        {category ? (
+                          <CategoryAmount cents={categoryCents(n.money.ce, category)} />
+                        ) : estimateDraft ? (
+                          <MetricDash />
+                        ) : (
+                          <Money cents={l.eacCents} exact />
+                        )}
+                      </Figure>
+                      <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                        <Figure variant="secondary">
+                          {showDashBudget ? (
+                            <MetricDash />
+                          ) : (
+                            <>
+                              CB <Money cents={n.money.cbCents} exact />
+                            </>
+                          )}
+                        </Figure>
+                        {showCostIndexes ? (
+                          <Figure variant="secondary">
+                            {estimateDraft ? (
+                              <MetricDash />
+                            ) : (
+                              <StatusIndex
+                                index={l.cpi}
+                                varianceCents={l.varianceCents}
+                                statusWord
+                              />
+                            )}
+                          </Figure>
+                        ) : null}
+                      </div>
+                      {/*
+                        Pending flags stay outside <details> so phone glance
+                        and e2e (approve-return @ 390) see them without a tap.
+                      */}
+                      {!estimateDraft &&
+                      ((l.approvalPendingQtyMilli ?? 0) > 0 ||
+                        (l.approvalPendingCents ?? 0) > 0) ? (
+                        <div
+                          className="mt-1 text-body text-caution"
+                          data-testid={`approval-pending-${l.code}`}
+                        >
+                          <span data-figure="detail">
+                            +{qty(l.approvalPendingQtyMilli ?? 0)} {l.unit}
+                            {(l.approvalPendingCents ?? 0) > 0 ? (
+                              <>
+                                {" · "}
+                                <Money
+                                  cents={l.approvalPendingCents!}
+                                  exact
+                                />{" "}
+                                pending
+                              </>
+                            ) : (
+                              " pending approval"
+                            )}
+                          </span>
+                        </div>
+                      ) : null}
+                      {!estimateDraft && pendingInstalledQtyMilli(l) > 0 ? (
+                        <div
+                          className="mt-1 text-body text-caution"
+                          data-testid={`pending-${l.code}`}
+                        >
+                          +{qty(pendingInstalledQtyMilli(l))} {l.unit} pending
+                          lock
+                        </div>
+                      ) : null}
+                      <details className="mt-2">
+                        <summary
+                          data-text="label"
+                          className="tap-target flex cursor-pointer list-none items-center text-label font-medium text-muted-foreground [&::-webkit-details-marker]:hidden"
+                        >
+                          More
+                        </summary>
+                        <div className="grid grid-cols-2 gap-2 pt-2 text-body">
+                          <div>
+                            <div
+                              data-text="label"
+                              className="text-label text-muted-foreground"
+                            >
+                              Earned
+                            </div>
+                            {estimateDraft ? (
+                              <MetricDash />
+                            ) : (
+                              <Money cents={l.earnedCents} exact />
+                            )}
+                          </div>
+                          <div>
+                            <div
+                              data-text="label"
+                              className="text-label text-muted-foreground"
+                            >
+                              Actual
+                            </div>
+                            {estimateDraft ? (
+                              <MetricDash />
+                            ) : (
+                              <Money cents={l.actualCents} exact />
+                            )}
+                          </div>
+                          <div>
+                            <div
+                              data-text="label"
+                              className="text-label text-muted-foreground"
+                            >
+                              {VALUE_SETS[valueSet].label}
+                            </div>
+                            {showDashBudget ? (
+                              <MetricDash />
+                            ) : (
+                              <BudgetCell
+                                money={n.money}
+                                set={valueSet}
+                                exact
+                              />
+                            )}
+                          </div>
+                          <div>
+                            <div
+                              data-text="label"
+                              className="text-label text-muted-foreground"
+                            >
+                              Installed
+                            </div>
+                            {estimateDraft ? (
+                              <MetricDash />
+                            ) : (
+                              <span className="tabular-nums">
+                                {qty(
+                                  l.evMethod === "units"
+                                    ? l.claimedInstalledQtyMilli
+                                    : l.installedQtyMilli,
+                                )}{" "}
+                                / {qty(l.budgetQtyMilli)} {l.unit}
+                              </span>
+                            )}
+                          </div>
+                          {!estimateDraft && l.earnDerivation ? (
+                            <div
+                              className="col-span-2 text-label text-pretty text-muted-foreground"
+                              data-testid="earn-derivation"
+                              data-text="label"
+                            >
+                              <DerivationText text={l.earnDerivation} />
+                            </div>
+                          ) : null}
+                          {!estimateDraft && l.forecastDerivation ? (
+                            <div
+                              className="col-span-2 text-label text-pretty text-muted-foreground"
+                              data-testid="forecast-derivation"
+                              data-text="label"
+                            >
+                              <DerivationText text={l.forecastDerivation} />
+                            </div>
+                          ) : null}
+                        </div>
+                      </details>
+                    </>
+                  ) : (
+                    <>
+                      <div
+                        data-text="label"
+                        className="mt-1 text-label text-muted-foreground"
+                      >
+                        {category
+                          ? COST_CATEGORY_LABEL[category]
+                          : VALUE_SETS[valueSet].label}
+                      </div>
+                      <Figure variant="primary" className="mt-0.5 block">
+                        {category ? (
+                          <CategoryAmount cents={categoryCents(n.money.ce, category)} />
+                        ) : showDashBudget ? (
+                          <MetricDash />
+                        ) : (
+                          <Money cents={centsOf(n.money, valueSet)} />
+                        )}
+                      </Figure>
+                    </>
                   )}
                 </div>
-              ) : (
-                <div className="mt-1 flex items-baseline justify-between gap-2 pr-2 text-xs">
-                  <span className="text-muted-foreground">
-                    {category
-                      ? COST_CATEGORY_LABEL[category]
-                      : VALUE_SETS[valueSet].label}
-                  </span>
-                  <BudgetFigure
-                    n={n}
-                    valueSet={valueSet}
-                    category={category}
-                    estimateDraft={estimateDraft}
-                    exact={Boolean(category)}
-                  />
-                </div>
-              )}
+              </div>
             </div>
           );
         })}

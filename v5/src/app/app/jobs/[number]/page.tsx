@@ -1,5 +1,4 @@
 import { Suspense } from "react";
-import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
   ApproveReportForm,
@@ -8,10 +7,18 @@ import {
 import { ChangeOrdersSection } from "@/components/app/change-orders";
 import { CostTable } from "@/components/app/cost-table";
 import { Money, StatusIndex, StatusPill } from "@/components/app/format";
-import { Kpi, KpiStrip, PageHeader, Section } from "@/components/app/page";
+import {
+  Kpi,
+  KpiStrip,
+  MetricCard,
+  PageHeader,
+  Section,
+} from "@/components/app/page";
 import { EvMethodControls } from "@/components/app/ev-method-controls";
+import { ConfirmForm } from "@/components/form/confirm-form";
 import { ImportEstimateForm } from "@/components/app/import-estimate-form";
 import { JobNewPlanSlot } from "@/components/app/job-new-plan-slot";
+import { JourneyHook } from "@/components/app/journey-hook";
 import { PlanCard } from "@/components/app/plan-card";
 import { ReportWorkForm } from "@/components/app/report-work-form";
 import {
@@ -21,7 +28,13 @@ import {
   parseCostCategory,
   type CostCategory,
 } from "@/lib/cost-category";
-import { mh, pct, usdShort } from "@/lib/ev";
+import { approveEstimateCopy, lockPeriodCopy } from "@/lib/confirm-copy";
+import { mh, pct, usdCents, usdShort } from "@/lib/ev";
+import {
+  showsCostIndexes,
+  showsJobPageCostIndexes,
+  showsStatusRiskBadge,
+} from "@/lib/role-fit";
 import { timedLoadJobPage } from "@/server/job-page";
 import { requireUser, type CurrentUser } from "@/server/session";
 import { runAction } from "@/app/app/assistant/actions";
@@ -63,6 +76,7 @@ export async function Job({
     (await searchParams)?.category,
   );
   const user = userOverride ?? (await requireUser());
+  // #62 path: overlapped fetches + WRITES-filtered jobChanges via job-page.ts
   const { data, timing: timingPayload } = await timedLoadJobPage(
     user.companyId,
     number,
@@ -84,6 +98,7 @@ export async function Job({
     coData,
     crewRows,
     reportedByPlan,
+    laborMhByItem,
   } = data;
   const {
     canEdit,
@@ -107,7 +122,51 @@ export async function Job({
       timeZone: "UTC",
     });
   const estimateDraft = p.job.estimateStatus === "draft";
+  const costIndexes = showsJobPageCostIndexes(user.role);
+  // PM and executive: phone fold leads with EAC and CPI (5.0.4-e). Field roles
+  // keep plans first so Submit stays in the first screen.
+  const phoneKpiFirst = showsCostIndexes(user.role);
+  // Executive: status, EAC, and CPI share one block. The rest of the KPI
+  // strip used to sit between them, so at 320×568 the status pill landed
+  // near y=1000 after the hook scrolled EAC to the top.
+  const executiveFold = user.role === "executive";
+  const headerOrder = executiveFold
+    ? "order-2"
+    : phoneKpiFirst
+      ? "max-md:order-2"
+      : undefined;
+  const plansOrder = executiveFold
+    ? "order-4 flex flex-col gap-5"
+    : phoneKpiFirst
+      ? "flex max-md:order-3 flex-col gap-5"
+      : "flex flex-col gap-5";
+  const kpiOrder = executiveFold
+    ? "order-3"
+    : phoneKpiFirst
+      ? "max-md:order-1"
+      : undefined;
+  const restOrder = executiveFold
+    ? "order-5 flex flex-col gap-5"
+    : phoneKpiFirst
+      ? "flex max-md:order-4 flex-col gap-5"
+      : "flex flex-col gap-5";
+  const statusBadge = showsStatusRiskBadge(user.role);
   const jobMoney = p.money.job;
+  const approveCopy = approveEstimateCopy({
+    jobNumber: p.job.number,
+    currentEstimateCents: jobMoney.ceCents,
+  });
+  const lockCopy = draftClaim
+    ? lockPeriodCopy({
+        jobNumber: p.job.number,
+        periodLabel: draftClaim.periodLabel,
+      })
+    : null;
+  const costBan =
+    /\bCPI\b|\bSPI\b|At risk|[−-]\$\d/;
+  const visibleChanges = (
+    statusBadge ? changes : changes.filter((c) => !costBan.test(c.summary))
+  ).slice(0, 20);
   // Initial combobox options: first leaves only. Large WBS uses server search.
   const costItems = p.lines.slice(0, 40).map((l) => ({
     value: l.id,
@@ -138,6 +197,9 @@ export async function Job({
     path: i.path,
     line: i.isLeaf ? byId.get(i.id) : undefined,
     money: p.money.byId[i.id]!,
+    actualMhMilli: i.isLeaf
+      ? (laborMhByItem.get(i.id)?.lockedMhMilli ?? 0)
+      : undefined,
   }));
   return (
     <>
@@ -148,96 +210,179 @@ export async function Job({
         data-queries={timingPayload.queries}
         data-total-ms={timingPayload.totalMs}
       />
-      <PageHeader
-        title={p.job.name}
-        meta={
-          <>
-            {p.job.number} · {p.job.owner} · PM {p.job.pmName} · finish{" "}
-            <time dateTime={p.job.finishOn} data-testid="job-finish">
-              {new Date(`${p.job.finishOn}T00:00:00Z`).toLocaleDateString(
-                "en-US",
-                { month: "short", year: "numeric", timeZone: "UTC" },
-              )}
-            </time>
-          </>
-        }
-        actions={
-          <div className="flex items-center gap-2">
-            {estimateDraft && canApprove ? (
-              <form action={runAction}>
-                <input
-                  type="hidden"
-                  name="action"
-                  value="estimate.approve"
-                />
-                <input type="hidden" name="job" value={p.job.number} />
-                <input
-                  type="hidden"
-                  name="label"
-                  value="Approve estimate"
-                />
-                <button
-                  type="submit"
-                  className="rounded-md border px-3 py-1.5 text-xs font-medium"
-                  data-testid="approve-estimate"
-                >
-                  Approve estimate
-                </button>
-              </form>
-            ) : null}
-            {draftClaim && canLock && !estimateDraft ? (
-              <form action={runAction}>
-                <input
-                  type="hidden"
-                  name="action"
-                  value="progressClaim.lock"
-                />
-                <input type="hidden" name="job" value={p.job.number} />
-                <input
-                  type="hidden"
-                  name="label"
-                  value={`Lock ${draftClaim.periodLabel}`}
-                />
-                <button
-                  type="submit"
-                  className="rounded-md border px-3 py-1.5 text-xs font-medium"
-                  data-testid="lock-claim"
-                >
-                  Lock {draftClaim.periodLabel}
-                </button>
-              </form>
-            ) : null}
-            {estimateDraft ? (
-              <span
-                className="inline-flex shrink-0 items-center rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
-                data-status="draft"
-                data-testid="draft-label"
-              >
-                Draft
-              </span>
-            ) : (
+      {executiveFold ? (
+        <div className="order-1 flex flex-col gap-3" data-testid="exec-fold">
+          {!estimateDraft && statusBadge ? (
+            <div className="flex flex-wrap items-center gap-2">
               <StatusPill
                 value={p.status!}
                 varianceCents={p.costVarianceCents}
+                testId="job-status"
               />
-            )}
-          </div>
-        }
-      />
-      <p
-        className="mb-3 text-xs text-muted-foreground"
-        data-testid="estimate-status"
-        data-status={p.job.estimateStatus}
-        data-source={p.job.estimateSource}
-      >
-        Estimate:{" "}
-        {estimateDraft
-          ? "draft — Approve freezes Original Budget from the Current Estimate"
-          : "approved — Original Budget frozen; Current Budget equals Original until change orders"}
-      </p>
-      {estimateDraft && canImport ? (
-        <ImportEstimateForm jobNumber={p.job.number} />
+            </div>
+          ) : null}
+          <KpiStrip>
+            <MetricCard
+              className="max-[400px]:py-2"
+              label="Estimate at completion (EAC)"
+              value={
+                estimateDraft ? (
+                  <span
+                    className="text-muted-foreground"
+                    data-testid="metric-dash"
+                  >
+                    —
+                  </span>
+                ) : (
+                  <span data-testid="job-eac" data-cents={p.eacCents}>
+                    {usdShort(p.eacCents)}
+                  </span>
+                )
+              }
+              secondary={
+                estimateDraft
+                  ? ["Approve the estimate to forecast"]
+                  : [
+                      `${p.costVarianceCents > 0 ? "+" : ""}${usdShort(p.costVarianceCents)} cost variance`,
+                    ]
+              }
+            />
+            <MetricCard
+              className="max-[400px]:py-2"
+              label="Cost performance (CPI)"
+              value={
+                estimateDraft ? (
+                  <span
+                    className="text-muted-foreground"
+                    data-testid="metric-dash"
+                  >
+                    —
+                  </span>
+                ) : (
+                  <StatusIndex
+                    index={p.cpi}
+                    varianceCents={p.costVarianceCents}
+                    indexTestId="job-cpi-index"
+                  />
+                )
+              }
+              secondary={
+                estimateDraft
+                  ? ["— earned", "— actual"]
+                  : [
+                      `Earned ${usdShort(p.earnedCents)}`,
+                      `Actual ${usdShort(p.actualCents)}`,
+                    ]
+              }
+              testId="job-cpi"
+            />
+          </KpiStrip>
+        </div>
       ) : null}
+      <div id="estimate" className={headerOrder}>
+        <PageHeader
+          title={p.job.name}
+          purpose="Plan field work, track cost against budget, and decide on changes for this job."
+          meta={
+            <>
+              {p.job.number} · {p.job.owner} · PM {p.job.pmName} · finish{" "}
+              <time dateTime={p.job.finishOn} data-testid="job-finish">
+                {new Date(`${p.job.finishOn}T00:00:00Z`).toLocaleDateString(
+                  "en-US",
+                  { month: "short", year: "numeric", timeZone: "UTC" },
+                )}
+              </time>
+            </>
+          }
+          actions={
+            <div className="flex items-center gap-2">
+              {estimateDraft && canApprove ? (
+                <ConfirmForm
+                  action={runAction}
+                  triggerLabel="Approve estimate"
+                  triggerClassName="rounded-md border px-3 py-1.5 text-xs font-medium max-sm:inline-flex max-sm:tap-target max-sm:items-center max-sm:justify-center max-sm:text-body"
+                  triggerTestId="approve-estimate"
+                  title={approveCopy.title}
+                  description={approveCopy.description}
+                  confirmLabel={approveCopy.confirmLabel}
+                  destructive={approveCopy.destructive}
+                >
+                  <input
+                    type="hidden"
+                    name="action"
+                    value="estimate.approve"
+                  />
+                  <input type="hidden" name="job" value={p.job.number} />
+                  <input
+                    type="hidden"
+                    name="label"
+                    value="Approve estimate"
+                  />
+                </ConfirmForm>
+              ) : null}
+              {draftClaim && canLock && !estimateDraft && lockCopy ? (
+                <ConfirmForm
+                  action={runAction}
+                  triggerLabel={`Lock ${draftClaim.periodLabel}`}
+                  triggerClassName="rounded-md border px-3 py-1.5 text-xs font-medium max-sm:inline-flex max-sm:tap-target max-sm:items-center max-sm:justify-center max-sm:text-body"
+                  triggerTestId="lock-claim"
+                  title={lockCopy.title}
+                  description={lockCopy.description}
+                  confirmLabel={lockCopy.confirmLabel}
+                  destructive={lockCopy.destructive}
+                >
+                  <input
+                    type="hidden"
+                    name="action"
+                    value="progressClaim.lock"
+                  />
+                  <input type="hidden" name="job" value={p.job.number} />
+                  <input
+                    type="hidden"
+                    name="label"
+                    value={`Lock ${draftClaim.periodLabel}`}
+                  />
+                </ConfirmForm>
+              ) : null}
+              {estimateDraft ? (
+                <span
+                  className="inline-flex shrink-0 items-center rounded-full bg-muted px-2 py-0.5 text-body font-medium text-muted-foreground"
+                  data-status="draft"
+                  data-testid="draft-label"
+                >
+                  Draft
+                </span>
+              ) : statusBadge && !executiveFold ? (
+                <StatusPill
+                  value={p.status!}
+                  varianceCents={p.costVarianceCents}
+                  testId="job-status"
+                />
+              ) : null}
+            </div>
+          }
+        />
+        <p
+          className="mb-3 text-xs text-muted-foreground max-[640px]:text-body"
+          data-testid="estimate-status"
+          data-status={p.job.estimateStatus}
+          data-source={p.job.estimateSource}
+        >
+          Estimate:{" "}
+          {estimateDraft
+            ? "draft — Approve freezes Original Budget from the Current Estimate"
+            : "approved — Original Budget frozen; Current Budget equals Original until change orders"}
+        </p>
+        {estimateDraft && canImport ? (
+          <ImportEstimateForm jobNumber={p.job.number} />
+        ) : null}
+      </div>
+      {/*
+        Phone (PM, executive) puts EAC and CPI above the title so both cards
+        sit above 568px. Desktop and field roles keep plans after the title
+        so Submit stays where it is (#662).
+      */}
+      <div className={plansOrder}>
       {/* Plans lead so Submit + crew footer stay reachable after KPI growth (#662). */}
       {canCreatePlan && !estimateDraft ? (
         <div className="contents" data-plan-today={today}>
@@ -270,7 +415,7 @@ export async function Job({
                   <input type="hidden" name="label" value="Submit plan" />
                   <button
                     type="submit"
-                    className="rounded-md border px-3 py-1.5 text-xs font-medium"
+                    className="tap-target rounded-md border px-3 py-2 text-body font-medium"
                     data-testid="submit-plan"
                   >
                     Submit plan
@@ -295,6 +440,7 @@ export async function Job({
                       unit: l.unit,
                       manHours: l.manHours,
                       qtyMilli: l.qtyMilli,
+                      budgetRate: l.budgetRate,
                       reportedManHours: reported?.manHours,
                       reportedQtyMilli: reported?.qtyMilli,
                     };
@@ -349,7 +495,7 @@ export async function Job({
                   {pl.lineCount === 1 ? "line" : "lines"} · {pl.manHours} MH
                 </span>
                 {pl.returnReason ? (
-                  <span className="text-xs text-caution">
+                  <span className="text-xs text-caution max-[640px]:text-label" data-text="label">
                     Returned: {pl.returnReason}
                   </span>
                 ) : null}
@@ -358,7 +504,70 @@ export async function Job({
           </ul>
         </details>
       ) : null}
+      </div>
+      {/*
+        5.0.4-e: phone fold shows EAC + CPI first (2-col grid) when the role
+        sees cost indexes (5.0.4-b). EAC carries cost variance; CPI carries
+        earned and actual as its two secondaries. Foreman omits both.
+      */}
+      <div className={kpiOrder}>
       <KpiStrip>
+        {costIndexes && !executiveFold ? (
+          <>
+            <MetricCard
+              label="Estimate at completion (EAC)"
+              value={
+                estimateDraft ? (
+                  <span
+                    className="text-muted-foreground"
+                    data-testid="metric-dash"
+                  >
+                    —
+                  </span>
+                ) : (
+                  <span data-testid="job-eac" data-cents={p.eacCents}>
+                    {usdShort(p.eacCents)}
+                  </span>
+                )
+              }
+              secondary={
+                estimateDraft
+                  ? ["Approve the estimate to forecast"]
+                  : [
+                      `${p.costVarianceCents > 0 ? "+" : ""}${usdShort(p.costVarianceCents)} cost variance`,
+                    ]
+              }
+            />
+            <MetricCard
+              label="Cost performance (CPI)"
+              value={
+                estimateDraft ? (
+                  <span
+                    className="text-muted-foreground"
+                    data-testid="metric-dash"
+                  >
+                    —
+                  </span>
+                ) : (
+                  <StatusIndex
+                    index={p.cpi}
+                    varianceCents={p.costVarianceCents}
+                    indexTestId="job-cpi-index"
+                  />
+                )
+              }
+              secondary={
+                estimateDraft
+                  ? ["— earned", "— actual"]
+                  : [
+                      `Earned ${usdShort(p.earnedCents)}`,
+                      `Actual ${usdShort(p.actualCents)}`,
+                    ]
+              }
+              testId="job-cpi"
+            />
+          </>
+        ) : null}
         <Kpi
           label="Original budget"
           value={
@@ -394,7 +603,7 @@ export async function Job({
           testId="job-estimate"
         />
         <Kpi
-          label="Earned to date"
+          label="Earned value (EV)"
           value={
             estimateDraft ? (
               <span className="text-muted-foreground" data-testid="metric-dash">
@@ -414,7 +623,7 @@ export async function Job({
           testId="job-earned"
         />
         <Kpi
-          label="Actual cost"
+          label="Actual cost (AC)"
           value={
             estimateDraft ? (
               <span className="text-muted-foreground" data-testid="metric-dash">
@@ -427,12 +636,15 @@ export async function Job({
           sub={
             estimateDraft
               ? "After estimate approval"
-              : p.sinceLockActualCents !== 0 ? (
+              : user.role !== "foreman" &&
+                  p.sinceLockActualCents > 0 &&
+                  p.lockPeriodLabel ? (
                   <>
                     vs {usdShort(p.earnedCents)} earned ·{" "}
-                    <span data-testid="job-actual-since-lock">
-                      <Money cents={p.sinceLockActualCents} /> since lock
-                    </span>
+                    <span
+                      data-testid="job-ac-since-lock"
+                      data-cents={p.sinceLockActualCents}
+                    >{`+${usdCents(p.sinceLockActualCents)} posted since ${p.lockPeriodLabel} lock`}</span>
                   </>
                 ) : (
                   `vs ${usdShort(p.earnedCents)} earned`
@@ -440,59 +652,39 @@ export async function Job({
           }
           testId="job-actual"
         />
-        <Kpi
-          label="CPI"
-          value={
-            estimateDraft ? (
-              <span className="text-muted-foreground" data-testid="metric-dash">
-                —
-              </span>
-            ) : (
-              <StatusIndex index={p.cpi} varianceCents={p.costVarianceCents} />
-            )
-          }
-          sub={
-            estimateDraft ? (
-              "EAC — · ETC —"
-            ) : (
-              <>
-                EAC{" "}
-                <span data-testid="job-eac" data-cents={p.eacCents}>
-                  {usdShort(p.eacCents)}
+        {costIndexes ? (
+          <Kpi
+            label="Schedule performance (SPI)"
+            value={
+              estimateDraft ? (
+                <span
+                  className="text-muted-foreground"
+                  data-testid="metric-dash"
+                >
+                  —
                 </span>
-                {" · ETC "}
-                {usdShort(p.etcCents)}
-              </>
-            )
-          }
-          testId="job-cpi"
-        />
-        <Kpi
-          label="SPI"
-          value={
-            estimateDraft ? (
-              <span className="text-muted-foreground" data-testid="metric-dash">
-                —
-              </span>
-            ) : (
-              <StatusIndex
-                index={p.spi}
-                varianceCents={p.scheduleVarianceCents}
-              />
-            )
-          }
-          sub={
-            estimateDraft
-              ? "After estimate approval"
-              : p.sinceLockPlannedCents !== 0
-                ? `${usdShort(p.plannedCents)} planned · ${usdShort(p.sinceLockPlannedCents)} PV since lock`
-                : `schedule variance · ${usdShort(p.plannedCents)} planned`
-          }
-          testId="job-spi"
-        />
+              ) : (
+                <StatusIndex
+                  index={p.spi}
+                  varianceCents={p.scheduleVarianceCents}
+                />
+              )
+            }
+            sub={
+              estimateDraft
+                ? "After estimate approval"
+                : p.sinceLockPlannedCents !== 0
+                  ? `Planned value (PV) ${usdShort(p.plannedCents)} · ${usdShort(p.sinceLockPlannedCents)} PV since lock`
+                  : `schedule variance · Planned value (PV) ${usdShort(p.plannedCents)}`
+            }
+            testId="job-spi"
+          />
+        ) : null}
       </KpiStrip>
+      </div>
+      <div className={restOrder}>
       <p
-        className="mt-2 text-xs text-muted-foreground"
+        className="mt-2 text-xs text-muted-foreground max-[640px]:text-body"
         data-testid="estimate-categories"
         data-source={p.job.estimateSource}
       >
@@ -519,7 +711,9 @@ export async function Job({
           "Lump budget — each cost item is one seeded total, with no labor, material, equipment, or subcontract split."
         )}
       </p>
-      {canEvEdit ? (
+      {/* Hide when EvMethodControls would render null — no empty section shell. */}
+      {canEvEdit &&
+      (evControls.milestones.length > 0 || evControls.pmItems.length > 0) ? (
         <Section
           title="Field measurement methods"
           meta="PM percent (with who/why) and weighted milestones — enterable on screen and via the assistant."
@@ -536,12 +730,9 @@ export async function Job({
         title="Budget vs earned value by cost code"
         meta={
           <span className="block whitespace-normal">
-            EV, AC, and PV share the last locked period; cost posted since that
-            lock shows separately. Foreman reports stay pending until the
-            superintendent approves; approved installs above the claim stay
-            pending lock until the PM locks. Job EAC is the sum of per-item
-            forecasts. CPI ≥ 1.00 green, 0.95 to 1.00 amber, under 0.95 red. A
-            cost overrun is never green.
+            {costIndexes
+              ? "EV, AC, and PV share the last locked period; cost posted since that lock shows separately. Foreman reports stay pending until the superintendent approves; approved installs above the claim stay pending lock until the PM locks. Job EAC is the sum of per-item forecasts. CPI ≥ 1.00 green, 0.95 to 1.00 amber, under 0.95 red. A cost overrun is never green."
+              : "Budget and earned amounts by cost code. Foreman reports stay pending until the superintendent approves."}
           </span>
         }
       >
@@ -553,6 +744,7 @@ export async function Job({
           estimateDraft={estimateDraft}
           jobNumber={p.job.number}
           category={categoryFilter}
+          showCostIndexes={costIndexes}
         />
       </Section>
       {coData ? (
@@ -568,25 +760,25 @@ export async function Job({
         title="Changes on this job"
         meta="Every edit, report, approve, return, and change order, by anyone on this job"
         actions={
-          <Link
+          <a
             href={`/app/jobs/${p.job.number}/changes`}
-            className="text-xs font-medium underline hover:no-underline"
+            className="tap-target text-body font-medium underline hover:no-underline max-[640px]:inline-flex max-[640px]:min-h-11 max-[640px]:min-w-11 max-[640px]:items-center"
             data-testid="job-changes-full-link"
           >
             Full change list
-          </Link>
+          </a>
         }
       >
-        {changes.length === 0 ? (
-          <p className="px-4 py-3 text-sm text-muted-foreground">
+        {visibleChanges.length === 0 ? (
+          <p className="px-4 py-3 text-sm text-muted-foreground max-[640px]:text-body">
             No changes yet.
           </p>
         ) : (
-          <ul className="divide-y px-4 text-sm" data-testid="job-changes">
-            {changes.map((c) => (
+          <ul className="divide-y px-4 text-sm max-[640px]:text-body" data-testid="job-changes">
+            {visibleChanges.map((c) => (
               <li key={c.id} className="py-2">
                 <span className="font-medium">{c.userName}</span> · {c.summary}{" "}
-                <span className="text-xs text-muted-foreground">
+                <span className="text-xs text-muted-foreground max-[640px]:text-label" data-text="label">
                   <LocalTime iso={c.createdAt} />
                 </span>
               </li>
@@ -594,6 +786,8 @@ export async function Job({
           </ul>
         )}
       </Section>
+      </div>
+      <JourneyHook role={user.role} />
     </>
   );
 }
@@ -611,7 +805,7 @@ function CategoryAmountLink({
 }) {
   const word = category === "sub" ? "subcontract" : category;
   return (
-    <Link
+    <a
       href={`/app/jobs/${jobNumber}?category=${category}#cost-codes`}
       className="font-medium text-foreground underline underline-offset-2 hover:no-underline max-md:inline-flex max-md:min-h-6 max-md:min-w-6 max-md:items-center"
       data-testid={`estimate-${category}`}
@@ -619,6 +813,6 @@ function CategoryAmountLink({
       title={`${COST_CATEGORY_LABEL[category]} cost codes on this job`}
     >
       {word} <Money cents={cents} />
-    </Link>
+    </a>
   );
 }

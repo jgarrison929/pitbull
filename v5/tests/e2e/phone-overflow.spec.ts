@@ -87,8 +87,13 @@ for (const viewport of VIEWPORTS) {
 
         for (const path of NAV_PAGES) {
           await page.goto(path);
+          // Prefer visible chrome. Foreman phone keeps job-strip (5.0.4-b).
           await expect(
-            page.locator("main, [data-testid='job-strip'], [data-testid='phone-tab-bar']").first(),
+            page
+              .locator(
+                "main:visible, [data-testid='job-strip']:visible, [data-testid='phone-tab-bar']:visible",
+              )
+              .first(),
           ).toBeVisible({ timeout: 30_000 });
           await assertNoPhoneOverflow(page);
         }

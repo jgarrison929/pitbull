@@ -23,7 +23,9 @@ import {
   type ForecastMethod,
   type Rollup,
 } from "@/lib/ev";
+import { calendarDateInTz } from "@/lib/plan-date";
 import { isEstimateDraft } from "@/lib/portfolio";
+import { todayPlanLabel, type TodayPlanLabel } from "@/lib/role-fit";
 import { overallStatus, type Status } from "@/lib/status";
 import { planDateToday, timeZoneForJob } from "@/lib/plan-date";
 import { portfolioRollupsSql } from "@/server/cost-rollups";
@@ -210,6 +212,57 @@ export type PortfolioJob = Awaited<
   ReturnType<typeof getPortfolio>
 >["jobs"][number];
 
+/**
+ * Foreman JobStrip: today's plan label per job (Report due / Reported / No plan today).
+ * One query for the company; does not filter by foreman — the strip lists every job.
+ */
+export const getTodayPlanLabelsByJob = cache(
+  async function getTodayPlanLabelsByJob(
+    companyId: string,
+    asOf = seedNow(),
+  ): Promise<Map<string, TodayPlanLabel>> {
+    const db = requireDb();
+    const today = calendarDateInTz(asOf);
+    const rows = await db
+      .select({
+        jobId: dailyPlans.jobId,
+        status: dailyPlans.status,
+      })
+      .from(dailyPlans)
+      .where(
+        and(eq(dailyPlans.companyId, companyId), eq(dailyPlans.planDate, today)),
+      );
+    const byJob = new Map<string, string[]>();
+    for (const r of rows) {
+      const list = byJob.get(r.jobId);
+      if (list) list.push(r.status);
+      else byJob.set(r.jobId, [r.status]);
+    }
+    const out = new Map<string, TodayPlanLabel>();
+    for (const [jobId, statuses] of byJob) {
+      out.set(jobId, todayPlanLabel(statuses));
+    }
+    return out;
+  },
+);
+
+/** Name and estimate state for chrome that must not roll up the WBS. */
+export async function getJobHeader(companyId: string, number: string) {
+  const db = requireDb();
+  const [job] = await db
+    .select({
+      id: jobs.id,
+      number: jobs.number,
+      name: jobs.name,
+      estimateStatus: jobs.estimateStatus,
+    })
+    .from(jobs)
+    .where(and(eq(jobs.companyId, companyId), eq(jobs.number, number)))
+    .limit(1);
+  if (!job) return null;
+  return { ...job, estimateDraft: isEstimateDraft(job) };
+}
+
 /** Job id only — for search/typeahead paths that must not hydrate the WBS. */
 export async function resolveJobId(companyId: string, number: string) {
   const db = requireDb();
@@ -252,7 +305,10 @@ export async function getJob(
       )
       .orderBy(asc(costItems.path)),
     db
-      .select({ lockedAt: progressClaims.lockedAt })
+      .select({
+        lockedAt: progressClaims.lockedAt,
+        periodLabel: progressClaims.periodLabel,
+      })
       .from(progressClaims)
       .innerJoin(
         jobs,
@@ -272,6 +328,7 @@ export async function getJob(
   if (!job) return null;
   const items = itemRows.map((r) => r.item);
   const lockAt = lockRows[0]?.lockedAt ?? null;
+  const lockPeriodLabel = lockRows[0]?.periodLabel ?? null;
   const cutoff = lockAt ?? asOf;
   const lines = leafLines(items, cutoff, asOf);
   // Prefer JS leaf rollup so claimed-installed / as-of PV match costLine exactly.
@@ -284,6 +341,8 @@ export async function getJob(
     /** Original, Current, and Estimate per WBS node and for the job, summed from leaves. */
     money: buildWbsMoney(items),
     lockAt,
+    /** Latest locked period label, e.g. "Period 1". Null when never locked. */
+    lockPeriodLabel,
     cutoff,
     ...r,
     ...(draft

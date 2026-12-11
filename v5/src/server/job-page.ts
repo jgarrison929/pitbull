@@ -4,6 +4,7 @@ import { getDbQueryCount } from "@/db";
 import { users } from "@/db/schema";
 import { planDateToday } from "@/lib/plan-date";
 import { listChangeOrders } from "@/server/change-orders";
+import { laborMhMilliByCostItem } from "@/server/cost-rollups";
 import {
   getJob,
   getJobEvControls,
@@ -109,14 +110,20 @@ export async function loadJobPage(
   role: Role,
 ) {
   const caps = jobPageCaps(role);
+  // The change feed only needs the job number, so it overlaps the WBS read.
+  // SQL already drops foreman cost-language rows, so the preview limit is
+  // the 20 shown on the page plus a small spare. It does not load the feed.
+  const changesP = jobChanges(companyId, number, 40, 0, {
+    excludeCostLanguage: role === "foreman",
+  });
   const p = await getJobCached(companyId, number);
   if (!p) return null;
 
   const todayLA = planDateToday(seedNow());
+  const laborMhP = laborMhMilliByCostItem(companyId, p.job.id);
   const pagePlansP = getJobPagePlans(companyId, p.job.id, todayLA);
   const siblingsP = Promise.all([
-    // Same WRITES-filtered feed as before (via job-changes, not assistant/actions).
-    jobChanges(companyId, p.job.number),
+    changesP,
     caps.canLock
       ? draftClaimForJob(companyId, p.job.id)
       : Promise.resolve(null),
@@ -144,11 +151,13 @@ export async function loadJobPage(
   const [
     [changes, draftClaim, evControls, approvalPending, coData, crewRows],
     reportedByPlan,
-  ] = await Promise.all([siblingsP, reportedP]);
+    laborMhByItem,
+  ] = await Promise.all([siblingsP, reportedP, laborMhP]);
 
   return {
     p,
     caps,
+    laborMhByItem,
     plans,
     openPlans,
     today,

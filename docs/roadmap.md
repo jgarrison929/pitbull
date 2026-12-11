@@ -127,7 +127,7 @@ State on 2026-11-02 at 10:30 AM PT. "Verify" is the latest Pitbull Verify verdic
 | [#52](https://github.com/jgarrison929/pitbull/pull/52), [#17](https://github.com/jgarrison929/pitbull/pull/17), [#14](https://github.com/jgarrison929/pitbull/pull/14) | CI guards against repeated agent mistakes, DB test hooks | `main` | Open |
 | [#6](https://github.com/jgarrison929/pitbull/pull/6) | Dependabot: TypeScript 7 | `main` | Not routed |
 
-Not started: 5.1.1 wire-up (links table, link actions, Gantt critical path), 5.1.2-b and 5.1.2-c, and all of 5.2.
+Not started: the 5.0.5 guided demo path (moved from 5.0.4-g on 2026-10-27), 5.1.1 wire-up (links table, link actions, Gantt critical path), 5.1.2-b and 5.1.2-c, and all of 5.2.
 
 ## Next: finish 5.0.x
 

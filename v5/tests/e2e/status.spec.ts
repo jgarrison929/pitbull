@@ -5,7 +5,12 @@ test("status page shows version, commit, ci-gate, last-verify and health", async
   page,
 }) => {
   await page.goto("/status");
-  await expect(page.getByText("Pitbull status")).toBeVisible();
+  const main = page.locator("main");
+  await expect(main.getByRole("heading", { name: "Status" })).toBeVisible();
+  await expect(main.getByTestId("page-purpose")).toHaveCount(1);
+  await expect(main.getByTestId("page-purpose")).toContainText(
+    /which build is live/i,
+  );
   await expect(page.getByTestId("status-version")).toHaveText(pkg.version);
   await expect(page.getByTestId("status-version")).not.toHaveText("0.0.0");
   await expect(page.getByTestId("status-commit")).toHaveText(
@@ -15,6 +20,20 @@ test("status page shows version, commit, ci-gate, last-verify and health", async
     await expect(page.getByTestId("status-commit")).toHaveText(
       /^[0-9a-f]{40}$/i,
     );
+  }
+  const full = (await page.getByTestId("status-commit").innerText()).trim();
+  const short = /^[0-9a-f]{7,}$/i.test(full) ? full.slice(0, 12) : full;
+  const visible = page.getByTestId("status-commit-visible");
+  await expect(visible).toHaveText(`Commit ${short}`);
+  await expect(visible).toHaveAttribute("title", `Commit ${full}`);
+  for (const width of [320, 390, 768, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const clip = await visible.evaluate((el) => ({
+      overflow: el.scrollWidth > el.clientWidth,
+      ellipsis: getComputedStyle(el).textOverflow === "ellipsis",
+    }));
+    expect(clip.overflow, `commit clips at ${width}`).toBe(false);
+    expect(clip.ellipsis, `commit ellipsis at ${width}`).toBe(false);
   }
   await expect(page.getByTestId("status-ci-gate")).toHaveText(
     /^(pass|fail|pending|unknown)( \(stale( \d+s)?\))?$/,
