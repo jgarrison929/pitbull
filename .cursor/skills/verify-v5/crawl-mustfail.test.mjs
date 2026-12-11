@@ -1117,9 +1117,13 @@ let htmlCases = 0;
   rmSync(path.join(repo, evidence[1]), { recursive: true, force: true });
 }
 {
-  // Watchdog: a page that never answers, then a page that does. The deadline is short here; the
-  // real default stays 30 s and does not move the 1,500 ms budget. A second page that sends its
-  // document and then holds one request stalls in networkidle with a fast response.
+  // Watchdog: a page that never answers, then a page that does. The page deadline here is short so
+  // this file does not wait out the 30 s production default. It stays above Playwright's 500 ms
+  // network-idle window, so the page after the hang still loads. Sign-in keeps its own deadline:
+  // it does two network-idle waits and is not the stall. The 1,500 ms budget does not move.
+  // A second page that sends its document and then holds one request stalls in networkidle with a fast response.
+  const PAGE_DEADLINE_MS = 1000;
+  const SIGN_IN_DEADLINE_MS = 8000;
   const stall = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     if (url.pathname === "/login") {
@@ -1169,7 +1173,7 @@ let htmlCases = 0;
   const runLog = createRunLog(path.join(logDir, "run.log"));
   const browser2 = await chromium.launch();
   try {
-    const hungRows = await crawl(browser2, stallBase, { pages: ["/hang", "/after"], roles: ["foreman"], widths: [390], deadlineMs: 2500, log: runLog, progressEvery: 1 });
+    const hungRows = await crawl(browser2, stallBase, { pages: ["/hang", "/after"], roles: ["foreman"], widths: [390], deadlineMs: PAGE_DEADLINE_MS, signInDeadlineMs: SIGN_IN_DEADLINE_MS, log: runLog, progressEvery: 1 });
     const hung = hungRows.find((r) => r.path === "/hang");
     const after = hungRows.find((r) => r.path === "/after");
     assert.ok(/watchdog step "goto"/.test(hung.error), hung.error);
@@ -1177,15 +1181,15 @@ let htmlCases = 0;
     assert.match(hung.error, /viewport 390/);
     assert.match(hung.error, /url \/hang/);
     assert.match(hung.error, /page\.url\(\) /);
-    assert.match(hung.error, /exceeded 2500 ms after \d+ ms/);
+    assert.match(hung.error, new RegExp(`exceeded ${PAGE_DEADLINE_MS} ms after \\d+ ms`));
     assert.equal(hung.loadFailed, true);
     assert.equal(after.loadFailed, undefined);
     assert.equal(after.status, 200);
-    const splitRows = await crawl(browser2, stallBase, { pages: ["/split"], roles: ["foreman"], widths: [1280], deadlineMs: 2500, log: runLog });
+    const splitRows = await crawl(browser2, stallBase, { pages: ["/split"], roles: ["foreman"], widths: [1280], deadlineMs: PAGE_DEADLINE_MS, signInDeadlineMs: SIGN_IN_DEADLINE_MS, log: runLog });
     const split = splitRows[0];
     assert.match(split.error, /watchdog step "networkidle"/);
     assert.ok(split.responseReceivedMs != null && split.responseReceivedMs < 400, `response ${split.responseReceivedMs} ${split.error}`);
-    assert.ok(split.judgedLoadedMs >= 2500, `judged ${split.judgedLoadedMs}`);
+    assert.ok(split.judgedLoadedMs >= PAGE_DEADLINE_MS, `judged ${split.judgedLoadedMs}`);
     assert.match(split.error, /server\/response \d+ ms, client\/harness \d+ ms after the response/);
     assert.match(split.error, /slowest pending wait: networkidle/);
     assert.match(split.error, /slowest pending request: GET .*\/api\/hold/);

@@ -794,7 +794,11 @@ export function failedRow({ role, width, path: p, error, extra = {}, theme = nul
  */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, log = null, progressEvery = 1 } = {}) {
+export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, signInDeadlineMs = null, log = null, progressEvery = 1 } = {}) {
+  // Sign-in stays on the page deadline unless a caller passes its own. The hang must-fail does that:
+  // its page deadline is short, and sign-in still has to finish two network-idle waits. Omitted, both clocks are deadlineMs (30 s by default).
+  const signInMs = signInDeadlineMs ?? deadlineMs;
+  const playwrightTimeout = Math.max(deadlineMs, signInMs) + 5000;
   const rows = [];
   const secrets = evidence ? (evidence.secrets ?? secretValues()) : [];
   const budgetMs = evidence?.budgetMs ?? PAGE_BUDGET_MS;
@@ -815,8 +819,8 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
       // 5.0.4 theme pass: the server reads the theme cookie for first paint, so set it before any load.
       if (theme) await ctx.addCookies([{ name: THEME_COOKIE, value: theme, url: base }]);
       let page = await ctx.newPage();
-      page.setDefaultTimeout(deadlineMs + 5000);
-      page.setDefaultNavigationTimeout(deadlineMs + 5000);
+      page.setDefaultTimeout(playwrightTimeout);
+      page.setDefaultNavigationTimeout(playwrightTimeout);
       let sink = { responses: [], console: [], page: [] };
       watch(page, sink);
       let clock = createNavTiming();
@@ -836,10 +840,10 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
       const safeUrl = () => {
         try { return page.url(); } catch { return null; }
       };
-      const stalledRow = (href, step, extra = {}) => {
+      const stalledRow = (href, step, extra = {}, limitMs = deadlineMs) => {
         const elapsedMs = Math.max(0, Date.now() - (clock.navStartedAt ?? Date.now()));
         const snap = snapshotTiming(clock);
-        const error = watchdogMessage({ role, width, url: href, elapsedMs, step, pageUrl: safeUrl(), deadlineMs, snap });
+        const error = watchdogMessage({ role, width, url: href, elapsedMs, step, pageUrl: safeUrl(), deadlineMs: limitMs, snap });
         return failedRow({
           role, width, path: href, error, extra: {
             ...extra,
@@ -897,8 +901,8 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         ctx = await browser.newContext(contextFor(width, height, theme));
         if (theme) await ctx.addCookies([{ name: THEME_COOKIE, value: theme, url: base }]);
         page = await ctx.newPage();
-        page.setDefaultTimeout(deadlineMs + 5000);
-        page.setDefaultNavigationTimeout(deadlineMs + 5000);
+        page.setDefaultTimeout(playwrightTimeout);
+        page.setDefaultNavigationTimeout(playwrightTimeout);
         sink = { responses: [], console: [], page: [] };
         watch(page, sink);
         clock = createNavTiming();
@@ -907,17 +911,17 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         clock.navStartedAt = Date.now();
         clock.step = "sign-in";
         clock.stepStartedAt = clock.navStartedAt;
-        const signed = await withPageDeadline(() => signInRole(page, base, role, deadlineMs + 5000), deadlineMs);
+        const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
         return !(signed.watchdog || signed.error);
       };
       try {
         clock.navStartedAt = Date.now();
         clock.step = "sign-in";
         clock.stepStartedAt = clock.navStartedAt;
-        const signed = await withPageDeadline(() => signInRole(page, base, role, deadlineMs + 5000), deadlineMs);
+        const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
         if (signed.watchdog || signed.error) {
           // S1: a failed sign-in is a FAIL row for every page this role × width would have loaded; the crawl goes on.
-          const sample = signed.watchdog ? stalledRow("/login", "sign-in") : null;
+          const sample = signed.watchdog ? stalledRow("/login", "sign-in", {}, signInMs) : null;
           const message = sample
             ? sample.error
             : `sign-in as ${role} threw: ${String(signed.error?.message ?? signed.error).split("\n")[0]}`;
@@ -965,7 +969,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
             wedged = true;
             const back = await reopen();
             if (!back) {
-              const message = stalledRow("/login", "sign-in").error;
+              const message = stalledRow("/login", "sign-in", {}, signInMs).error;
               for (let n = pi + 1; n < pages.length; n++) emit(failedRow({ role, width, path: pages[n], error: message, extra: { watchdog: true }, theme, height }));
               break;
             }
