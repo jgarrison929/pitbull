@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect } from "react";
+import { useEffect } from "react";
 
 const ACTION_IDS = [
   "submit-plan",
@@ -63,7 +63,7 @@ function inView(el: Element) {
  * same viewport when they fit.
  */
 export function JourneyHook({ role }: { role: string }) {
-  useLayoutEffect(() => {
+  useEffect(() => {
     const apply = () => {
       for (const id of ACTION_IDS) {
         for (const el of document.querySelectorAll(`[data-testid="${id}"]`)) {
@@ -125,11 +125,13 @@ export function JourneyHook({ role }: { role: string }) {
       eac.scrollIntoView({ block: "start" });
     };
 
-    apply();
-    const frame = requestAnimationFrame(apply);
+    // After the streamed document is complete. Running this from
+    // useLayoutEffect during hydration moves nodes the reveal script still needs.
+    if (document.readyState === "complete") apply();
+    else window.addEventListener("load", apply, { once: true });
     window.addEventListener("hashchange", apply);
     return () => {
-      cancelAnimationFrame(frame);
+      window.removeEventListener("load", apply);
       window.removeEventListener("hashchange", apply);
     };
   }, [role]);

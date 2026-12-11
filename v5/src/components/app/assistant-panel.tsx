@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation";
 import {
   useActionState,
+  startTransition,
   useEffect,
   useRef,
   useState,
@@ -83,6 +84,7 @@ export function AssistantPanel({
     compact && !showAll && runs.length > 3 ? runs.length - 3 : 0;
 
   function onSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
     const fd = new FormData(e.currentTarget);
     const prompt = String(fd.get("prompt") ?? "").trim();
     if (!prompt) return;
@@ -90,6 +92,12 @@ export function AssistantPanel({
       prompt,
       role: demoRole,
       path: pathname,
+    });
+    // Not <form action={formAction}>. That prop postpones the composer into a
+    // hidden $RS segment, and a cached client bundle can delete the placeholder
+    // before the reveal script runs (parentNode on null).
+    startTransition(() => {
+      formAction(fd);
     });
   }
 
@@ -312,7 +320,6 @@ export function AssistantPanel({
       </div>
       <form
         ref={formRef}
-        action={formAction}
         onSubmit={onSubmit}
         className={cn(
           "flex items-center gap-2 border-t bg-card p-3",
