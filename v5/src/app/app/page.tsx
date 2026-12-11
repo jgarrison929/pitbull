@@ -91,7 +91,11 @@ async function Portfolio({
         </div>
         <div className="hidden md:contents">
           {next}
-          <Section title="Jobs" meta="Active jobs and percent complete">
+          <Section
+            className="min-w-0 max-w-full"
+            title="Jobs"
+            meta="Active jobs and percent complete"
+          >
             <PortfolioTable
               jobs={jobs}
               role={user.role}
@@ -128,9 +132,11 @@ async function Portfolio({
             <li key={row.href}>
               <a
                 href={row.href}
-                className="tap-target underline-offset-2 hover:underline max-[640px]:inline-flex max-[640px]:min-h-11 max-[640px]:items-center"
+                className="tap-target block w-full min-w-0 underline-offset-2 hover:underline max-[640px]:min-h-11"
               >
-                <AtRiskAmount text={row.text} cents={row.cents} />
+                <span className="whitespace-normal">
+                  <AtRiskAmount text={row.text} cents={row.cents} />
+                </span>
               </a>
             </li>
           ))}
@@ -182,6 +188,7 @@ async function Portfolio({
       </KpiStrip>
       <Section
         id={PORTFOLIO_JOBS_ID}
+        className="min-w-0 max-w-full"
         title="Jobs"
         meta={
           costIndexes

@@ -72,8 +72,8 @@ export function PortfolioTable({
         Role-fit (5.0.4-b): foreman and superintendent omit CPI/SPI columns.
         Sortable headers and whole-row links stay on the columns this role sees.
       */}
-      <div className="hidden min-w-0 lg:block">
-        <table className="w-full text-body">
+      <div className="hidden w-full min-w-0 max-w-full overflow-x-auto lg:block">
+        <table className="portfolio-fit w-full min-w-full text-body">
           <thead>
             <tr className="border-b">
               {columns.map((column) => (
@@ -168,7 +168,7 @@ export function PortfolioTable({
                   </>
                 ) : null}
                 {statusBadge ? (
-                  <Td className="whitespace-nowrap">
+                  <Td>
                     {p.estimateDraft ? (
                       <DraftLabel />
                     ) : (

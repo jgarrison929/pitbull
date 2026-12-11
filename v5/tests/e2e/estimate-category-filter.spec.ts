@@ -171,8 +171,8 @@ test("equipment filter on a phone survives in the URL and does not scroll sidewa
   const equipmentLink = page.getByTestId("estimate-equipment");
   await equipmentLink.scrollIntoViewIfNeeded();
   const box = await equipmentLink.boundingBox();
-  expect(box?.width ?? 0).toBeGreaterThanOrEqual(24);
-  expect(box?.height ?? 0).toBeGreaterThanOrEqual(24);
+  expect(box?.width ?? 0).toBeGreaterThanOrEqual(44);
+  expect(box?.height ?? 0).toBeGreaterThanOrEqual(44);
   await equipmentLink.click();
   await expect(page).toHaveURL(/category=equipment/);
   await expect(page.getByTestId("cost-category-filter")).toBeVisible();

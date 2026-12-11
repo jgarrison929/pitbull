@@ -140,7 +140,7 @@ async function CompanyBadge() {
       <a
         href="/app"
         data-testid="company-name"
-        className="min-w-0 rounded-sm font-medium text-pretty break-words whitespace-normal underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="phone-hit min-w-0 max-w-full rounded-sm font-medium text-pretty break-words whitespace-normal underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         {user.companyName}
       </a>

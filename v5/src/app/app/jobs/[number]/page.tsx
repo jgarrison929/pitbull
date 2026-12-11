@@ -807,7 +807,7 @@ function CategoryAmountLink({
   return (
     <a
       href={`/app/jobs/${jobNumber}?category=${category}#cost-codes`}
-      className="font-medium text-foreground underline underline-offset-2 hover:no-underline max-md:inline-flex max-md:min-h-6 max-md:min-w-6 max-md:items-center"
+      className="phone-hit font-medium text-foreground underline underline-offset-2 hover:no-underline"
       data-testid={`estimate-${category}`}
       aria-current={active ? "page" : undefined}
       title={`${COST_CATEGORY_LABEL[category]} cost codes on this job`}

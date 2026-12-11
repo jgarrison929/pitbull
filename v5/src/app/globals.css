@@ -238,4 +238,35 @@ a.text-brand[aria-current="page"] {
         min-height: 2.75rem;
         min-width: 2.75rem;
     }
+    /*
+     * Inclusive of 480px. Tailwind's max-[480px] variant is max-width below 480,
+     * so a 480px phone never received the hit area.
+     */
+    @media (max-width: 480px) {
+        .phone-hit {
+            display: inline-flex;
+            align-items: center;
+            box-sizing: border-box;
+            min-height: 2.75rem;
+            min-width: 2.75rem;
+        }
+    }
+    /*
+     * Executive portfolio at 1280 sits beside the assistant rail. Default cell
+     * padding made the status column paint past the Jobs card. Tighter padding
+     * keeps every column, including the status pill, inside the card.
+     */
+    .portfolio-fit th,
+    .portfolio-fit td {
+        padding-left: 0.25rem;
+        padding-right: 0.25rem;
+    }
+    .portfolio-fit th:first-child,
+    .portfolio-fit td:first-child {
+        padding-left: 0;
+    }
+    .portfolio-fit th:last-child,
+    .portfolio-fit td:last-child {
+        padding-right: 0;
+    }
 }
