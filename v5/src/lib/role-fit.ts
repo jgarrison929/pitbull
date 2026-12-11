@@ -38,6 +38,36 @@ export function showsJobPageCostIndexes(role: string): boolean {
   return role !== "foreman";
 }
 
+/**
+ * Desktop cost-tree columns that stay on the whole cost code when a category
+ * filter is on. Order matches the header in `cost-table.tsx`: Earned, Actual,
+ * then CPI when `showCostIndexes` (the same flag as `showsJobPageCostIndexes`).
+ */
+export function wholeCostCodeColumnLabels(
+  showCostIndexes: boolean,
+): readonly string[] {
+  return showCostIndexes ? ["Earned", "Actual", "CPI"] : ["Earned", "Actual"];
+}
+
+function figureList(labels: readonly string[]): string {
+  const words = labels.map((label, i) =>
+    i === 0 || label === "CPI" ? label : label.toLowerCase(),
+  );
+  if (words.length <= 2) return words.join(" and ");
+  return `${words.slice(0, -1).join(", ")}, and ${words[words.length - 1]}`;
+}
+
+/**
+ * Category-filter banner. Names only `wholeCostCodeColumnLabels`.
+ * The CPI column keeps the sentence shipped with the filter. Without it,
+ * the same list reads as what the foreman columns cover.
+ */
+export function categoryFilterScopeSentence(showCostIndexes: boolean): string {
+  const labels = wholeCostCodeColumnLabels(showCostIndexes);
+  const verb = labels.includes("CPI") ? "are" : "are for";
+  return `${figureList(labels)} ${verb} the whole cost code, not this category.`;
+}
+
 export function showsStatusRiskBadge(role: string): boolean {
   return role !== "foreman";
 }
