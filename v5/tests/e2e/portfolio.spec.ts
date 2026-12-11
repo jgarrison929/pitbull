@@ -33,6 +33,157 @@ test("portfolio reads the visitor's sandbox from Postgres", async ({
   await expect(page.getByText("not seed-only")).toHaveCount(0);
 });
 
+const KPI_CARDS = [
+  {
+    name: /Contract value/,
+    testId: "kpi-contract",
+    href: "/app?sort=contract&dir=desc#jobs",
+    column: "contract",
+    ariaSort: "descending",
+    jobs: [
+      "SR-99 / Airport Way Interchange",
+      "Cedar Creek Bridge Replacement",
+      "I-5 Culvert & Drainage Rehab",
+      "Harbor Side Abutment — Phase 1",
+    ],
+  },
+  {
+    name: /Earned to date/,
+    testId: "kpi-earned",
+    // No earned-dollar column. Percent complete is the share of budget earned.
+    href: "/app?sort=complete&dir=desc#jobs",
+    column: "complete",
+    ariaSort: "descending",
+    jobs: [
+      "I-5 Culvert & Drainage Rehab",
+      "SR-99 / Airport Way Interchange",
+      "Cedar Creek Bridge Replacement",
+      "Harbor Side Abutment — Phase 1",
+    ],
+  },
+  {
+    name: /Portfolio CPI/,
+    testId: "kpi-cpi",
+    href: "/app?sort=cpi&dir=asc#jobs",
+    column: "cpi",
+    ariaSort: "ascending",
+    jobs: [
+      "Cedar Creek Bridge Replacement",
+      "I-5 Culvert & Drainage Rehab",
+      "SR-99 / Airport Way Interchange",
+      "Harbor Side Abutment — Phase 1",
+    ],
+  },
+  {
+    name: /Portfolio SPI/,
+    testId: "kpi-spi",
+    href: "/app?sort=spi&dir=asc#jobs",
+    column: "spi",
+    ariaSort: "ascending",
+    jobs: [
+      "I-5 Culvert & Drainage Rehab",
+      "Cedar Creek Bridge Replacement",
+      "SR-99 / Airport Way Interchange",
+      "Harbor Side Abutment — Phase 1",
+    ],
+  },
+] as const;
+
+test("portfolio KPI cards link to the jobs table sorted by that metric", async ({
+  page,
+}) => {
+  await signIn(page, "pm");
+
+  for (const card of KPI_CARDS) {
+    const link = page.getByRole("link", { name: card.name });
+    await expect(link).toHaveAttribute("href", card.href);
+    await expect(link.getByTestId(card.testId)).toBeVisible();
+  }
+
+  const contract = page.getByRole("link", { name: /Contract value/ });
+  const label = contract.locator("div").first();
+  await expect(label).toHaveCSS("text-decoration-line", "none");
+  await contract.hover();
+  await expect(label).toHaveCSS("text-decoration-line", "underline");
+  await page.waitForTimeout(200);
+  const hoverBg = await contract.evaluate(
+    (el) => getComputedStyle(el).backgroundColor,
+  );
+  await page.mouse.move(0, 0);
+  const plainBg = await contract.evaluate(
+    (el) => getComputedStyle(el).backgroundColor,
+  );
+  expect(hoverBg).not.toBe(plainBg);
+
+  // Programmatic focus is not :focus-visible. A keyboard round-trip is.
+  await contract.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(contract).toBeFocused();
+  const ring = await contract.evaluate((el) => getComputedStyle(el).boxShadow);
+  expect(ring).toContain("2px");
+  await page.keyboard.press("Enter");
+
+  for (const card of KPI_CARDS) {
+    if (card.column !== "contract") {
+      await page.getByRole("link", { name: card.name }).click();
+    }
+    await expect.poll(() => {
+      const url = new URL(page.url());
+      return `${url.pathname}${url.search}${url.hash}`;
+    }).toBe(card.href);
+    await expect.poll(() =>
+      page.locator("#jobs").evaluate((el) => el.getBoundingClientRect().top),
+    ).toBeLessThanOrEqual(20);
+    await expect(page.getByTestId(`sort-${card.column}`)).toHaveAttribute(
+      "data-sort-dir",
+      card.ariaSort === "ascending" ? "asc" : "desc",
+    );
+    await expect(
+      page.locator("th", { has: page.getByTestId(`sort-${card.column}`) }),
+    ).toHaveAttribute("aria-sort", card.ariaSort);
+    await expect(
+      page.getByTestId("portfolio-table").getByRole("link"),
+    ).toHaveText([...card.jobs]);
+  }
+
+  // Job-page KPI cards stay plain figures. Only the portfolio strip drills in.
+  await page.goto("/app/jobs/25-031");
+  const jobCpiInLink = await page
+    .getByTestId("job-cpi")
+    .evaluate((el) => el.closest("a") != null);
+  expect(jobCpiInLink).toBe(false);
+});
+
+test("on a phone a portfolio KPI card scrolls to that jobs order", async ({
+  browser,
+}) => {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  await signIn(page, "pm");
+  await page.getByRole("link", { name: /Portfolio CPI/ }).click();
+  await expect.poll(() => {
+    const url = new URL(page.url());
+    return `${url.pathname}${url.search}${url.hash}`;
+  }).toBe("/app?sort=cpi&dir=asc#jobs");
+  await expect.poll(() =>
+    page.locator("#jobs").evaluate((el) => el.getBoundingClientRect().top),
+  ).toBeLessThanOrEqual(20);
+  // The phone card link wraps the whole row. The name is the only wrapping line.
+  await expect(
+    page.getByTestId("portfolio-cards").locator(".whitespace-normal"),
+  ).toHaveText([
+    "Cedar Creek Bridge Replacement",
+    "I-5 Culvert & Drainage Rehab",
+    "SR-99 / Airport Way Interchange",
+    "Harbor Side Abutment — Phase 1",
+  ]);
+  await page.close();
+});
+
 test("job page shows budget vs earned value by cost code and tomorrow's plan", async ({
   page,
 }) => {

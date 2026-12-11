@@ -32,15 +32,25 @@ export function Kpi({
   value,
   sub,
   testId,
+  href,
 }: {
   label: string;
   value: React.ReactNode;
   sub?: React.ReactNode;
   testId?: string;
+  /** Whole card links to the breakdown behind the number. */
+  href?: string;
 }) {
-  return (
-    <div className="rounded-lg border bg-card px-4 py-3">
-      <div className="text-xs font-medium text-muted-foreground">{label}</div>
+  const body = (
+    <>
+      <div
+        className={cn(
+          "text-xs font-medium text-muted-foreground",
+          href && "group-hover:underline group-focus-visible:underline",
+        )}
+      >
+        {label}
+      </div>
       <div
         className="mt-1 text-xl font-semibold tracking-tight tabular-nums"
         data-testid={testId}
@@ -48,7 +58,24 @@ export function Kpi({
         {value}
       </div>
       {sub && <div className="mt-0.5 text-xs text-muted-foreground">{sub}</div>}
-    </div>
+    </>
+  );
+  if (!href) {
+    return <div className="rounded-lg border bg-card px-4 py-3">{body}</div>;
+  }
+  // Plain <a>, not next/link: partial prefetch still fires ?_rsc= on Link
+  // and these four cards sit in the viewport on every portfolio load.
+  return (
+    <a
+      href={href}
+      className={cn(
+        "group block cursor-pointer rounded-lg border bg-card px-4 py-3 text-foreground no-underline transition-colors",
+        "hover:bg-muted",
+        "focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+      )}
+    >
+      {body}
+    </a>
   );
 }
 
@@ -58,15 +85,24 @@ export function Section({
   actions,
   children,
   className,
+  id,
 }: {
   title: string;
   meta?: React.ReactNode;
   actions?: React.ReactNode;
   children: React.ReactNode;
   className?: string;
+  id?: string;
 }) {
   return (
-    <section className={cn("rounded-lg border bg-card", className)}>
+    <section
+      id={id}
+      className={cn(
+        "rounded-lg border bg-card",
+        id && "scroll-mt-4",
+        className,
+      )}
+    >
       <header className="flex items-start justify-between gap-3 border-b px-4 py-2.5">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold">{title}</h2>
