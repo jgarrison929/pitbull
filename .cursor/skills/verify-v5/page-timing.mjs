@@ -166,13 +166,28 @@ function ms(n) {
  */
 export function edgeDurationClause(row) {
   const raw = row?.edgeDurationMs ?? row?.edgeDuration;
-  if (raw == null || raw === "") return "edge: n/a";
+  const reason = typeof row?.edgeReason === "string" && row.edgeReason.trim() ? " (" + sanitizeReason(row.edgeReason) + ")" : "";
+  if (raw == null || raw === "") return "edge: n/a" + reason;
   const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(n) || n < 0) return "edge: n/a";
-  return `edge: ${Math.round(n)} ms`;
+  if (!Number.isFinite(n) || n < 0) return "edge: n/a" + reason;
+  const arrival = Number.isFinite(row?.edgeArrivalMs) ? ", arrived " + Math.round(row.edgeArrivalMs) + " ms after navigation start" : "";
+  return "edge: " + Math.round(n) + " ms" + arrival;
 }
 
 const NAV_FIELDS = ["responseStart", "responseEnd", "domContentLoadedEventEnd", "loadEventEnd"];
+// Network-path fields, ms from navigation start. A browser that omits one gives null, never a guess.
+const NETWORK_PATH_FIELDS = ["domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd", "secureConnectionStart", "requestStart", "responseStart"];
+
+export function normalizeNetworkPath(raw) {
+  // Raw Navigation Timing is flat; an already-normalized navTiming carries the same fields under networkPath.
+  const src = raw && typeof raw === "object" && raw.networkPath && typeof raw.networkPath === "object" ? raw.networkPath : raw;
+  const out = {};
+  for (const key of NETWORK_PATH_FIELDS) {
+    const n = src && typeof src === "object" && src[key] != null ? Number(src[key]) : NaN;
+    out[key] = Number.isFinite(n) ? n : null;
+  }
+  return out;
+}
 
 function sanitizeReason(reason) {
   const text = String(reason ?? "").replace(/[()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
@@ -222,6 +237,7 @@ export function normalizeNavTiming(raw) {
     loadEventEnd: nums.loadEventEnd,
     bodyTransferMs: nums.responseEnd - nums.responseStart,
     clientWorkMs: nums.loadEventEnd - nums.responseEnd,
+    networkPath: normalizeNetworkPath(raw),
     resources: slowestResources(raw.resources),
   };
 }
@@ -255,7 +271,12 @@ export function navTimingClause(row) {
   if (!presented.navTiming) return `nav-timing: n/a (${presented.navTimingReason})`;
   const t = presented.navTiming;
   const resources = t.resources.length ? t.resources.map(formatResource).join(" | ") : "none";
-  return `nav-timing: responseStart ${ms(t.responseStart)}, responseEnd ${ms(t.responseEnd)}, domContentLoadedEventEnd ${ms(t.domContentLoadedEventEnd)}, loadEventEnd ${ms(t.loadEventEnd)}; body transfer ${ms(t.bodyTransferMs)}; client work ${ms(t.clientWorkMs)}; slowest resources: ${resources}`;
+  const np = t.networkPath;
+  const path = np
+    ? "; network-path: domainLookup " + ms(np.domainLookupStart) + "-" + ms(np.domainLookupEnd) + ", connect " + ms(np.connectStart) + "-" + ms(np.connectEnd) + ", secureConnectionStart " + ms(np.secureConnectionStart) + ", requestStart " + ms(np.requestStart) + ", responseStart " + ms(np.responseStart)
+    : "";
+  const lt = row?.longTasks ? "; long tasks: " + row.longTasks.count + " (total " + row.longTasks.totalMs + " ms, max " + row.longTasks.maxMs + " ms)" : row?.longTasksReason ? "; long tasks: n/a (" + sanitizeReason(row.longTasksReason) + ")" : "";
+  return `nav-timing: responseStart ${ms(t.responseStart)}, responseEnd ${ms(t.responseEnd)}, domContentLoadedEventEnd ${ms(t.domContentLoadedEventEnd)}, loadEventEnd ${ms(t.loadEventEnd)}; body transfer ${ms(t.bodyTransferMs)}; client work ${ms(t.clientWorkMs)}${path}${lt}; slowest resources: ${resources}`;
 }
 
 /** Fields merged into pages.jsonl and failure-capture JSON. Empty for an on-budget row. */
@@ -263,8 +284,16 @@ export function crawlTimingEvidence(row, budgetMs) {
   const judged = Number.isFinite(row?.judgedLoadedMs) ? row.judgedLoadedMs : row?.idleMs;
   if (!(Number.isFinite(judged) && Number.isFinite(budgetMs) && judged > budgetMs)) return {};
   const presented = presentedNavTiming(row);
-  if (presented.navTiming) return { navTiming: presented.navTiming };
-  return { navTiming: null, navTimingReason: presented.navTimingReason };
+  // Edge and long-task fields: present when read, null plus a reason when not. Never a guess.
+  const extra = {
+    edgeDurationMs: Number.isFinite(row?.edgeDurationMs) ? row.edgeDurationMs : null,
+    edgeArrivalMs: Number.isFinite(row?.edgeArrivalMs) ? row.edgeArrivalMs : null,
+    edgeReason: Number.isFinite(row?.edgeDurationMs) ? null : sanitizeReason(row?.edgeReason ?? "no edge source supplied"),
+    longTasks: row?.longTasks ?? null,
+    longTasksReason: row?.longTasks ? null : sanitizeReason(row?.longTasksReason ?? "long tasks not read"),
+  };
+  if (presented.navTiming) return { navTiming: presented.navTiming, ...extra };
+  return { navTiming: null, navTimingReason: presented.navTimingReason, ...extra };
 }
 
 /** Attach a missing-timing reason only when this load is already over the budget. */
@@ -298,6 +327,12 @@ export function collectNavigationTimingInPage() {
     });
   }
   return {
+    domainLookupStart: nav.domainLookupStart,
+    domainLookupEnd: nav.domainLookupEnd,
+    connectStart: nav.connectStart,
+    connectEnd: nav.connectEnd,
+    secureConnectionStart: nav.secureConnectionStart,
+    requestStart: nav.requestStart,
     responseStart: nav.responseStart,
     responseEnd: nav.responseEnd,
     domContentLoadedEventEnd: nav.domContentLoadedEventEnd,
