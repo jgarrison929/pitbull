@@ -857,8 +857,12 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
       const safeUrl = () => {
         try { return page.url(); } catch { return null; }
       };
-      const stalledRow = (href, step, extra = {}, limitMs = deadlineMs) => {
-        const elapsedMs = Math.max(0, Date.now() - (clock.navStartedAt ?? Date.now()));
+      const stalledRow = (href, step, extra = {}, limitMs = deadlineMs, watchdogElapsedMs = null) => {
+        // A fired deadline reports its own monotonic elapsed, measured from when that
+        // timer was armed. A thrown load (no timer win) keeps the wall-clock duration.
+        const elapsedMs = Number.isFinite(watchdogElapsedMs)
+          ? watchdogElapsedMs
+          : Math.max(0, Date.now() - (clock.navStartedAt ?? Date.now()));
         const snap = snapshotTiming(clock);
         const error = watchdogMessage({ role, width, url: href, elapsedMs, step, pageUrl: safeUrl(), deadlineMs: limitMs, snap });
         return failedRow({
@@ -889,7 +893,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           deadlineMs,
         );
         if (raced.watchdog) {
-          const row = stalledRow(href, clock.step || "navigation", extra);
+          const row = stalledRow(href, clock.step || "navigation", extra, deadlineMs, raced.elapsedMs);
           if (evidence) await Promise.race([capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, row.error, timingExtra(row)), sleep(1000)]);
           return row;
         }
@@ -951,7 +955,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         clock.step = "sign-in";
         clock.stepStartedAt = clock.navStartedAt;
         const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
-        return !(signed.watchdog || signed.error);
+        return signed;
       };
       const judgeRow = (candidate) => candidate.scheduleDenial
         ? scheduleDenialFailures(candidate)
@@ -968,7 +972,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
       const rerunLoad = async (href, extra, first) => {
         if (first.watchdog || first.loadFailed) {
           const back = await reopen();
-          if (!back) {
+          if (back.watchdog || back.error) {
             return failedRow({
               role, width, path: href,
               error: "load threw: rerun after watchdog could not sign in again",
@@ -990,7 +994,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
         if (signed.watchdog || signed.error) {
           // S1: a failed sign-in is a FAIL row for every page this role × width would have loaded; the crawl goes on.
-          const sample = signed.watchdog ? stalledRow("/login", "sign-in", {}, signInMs) : null;
+          const sample = signed.watchdog ? stalledRow("/login", "sign-in", {}, signInMs, signed.elapsedMs) : null;
           const message = sample
             ? sample.error
             : `sign-in as ${role} threw: ${String(signed.error?.message ?? signed.error).split("\n")[0]}`;
@@ -1027,7 +1031,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           const discovered = await withPageDeadline(() => discoverDrillLinks(page), deadlineMs);
           if (discovered.watchdog || discovered.error) {
             const message = discovered.watchdog
-              ? stalledRow(row.path, "discover-drill-links").error
+              ? stalledRow(row.path, "discover-drill-links", {}, deadlineMs, discovered.elapsedMs).error
               : `load threw: ${String(discovered.error?.message ?? discovered.error).split("\n")[0]}`;
             row.watchdog = discovered.watchdog || row.watchdog;
             row.error = message;
@@ -1062,8 +1066,8 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           if (row.watchdog) {
             wedged = true;
             const back = await reopen();
-            if (!back) {
-              const sample = stalledRow("/login", "sign-in", {}, signInMs);
+            if (back.watchdog || back.error) {
+              const sample = stalledRow("/login", "sign-in", {}, signInMs, back.watchdog ? back.elapsedMs : null);
               for (let n = pi + 1; n < pages.length; n++) {
                 const href = pages[n];
                 const first = failedRow({
@@ -1120,7 +1124,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
             const linked = await withPageDeadline(() => costItemPlanLinks(page), deadlineMs);
             if (linked.watchdog || linked.error) {
               const message = linked.watchdog
-                ? stalledRow(want, "cost-item-plan-links").error
+                ? stalledRow(want, "cost-item-plan-links", {}, deadlineMs, linked.elapsedMs).error
                 : `load threw: ${String(linked.error?.message ?? linked.error).split("\n")[0]}`;
               row.watchdog = linked.watchdog || row.watchdog;
               row.error = row.error ?? message;

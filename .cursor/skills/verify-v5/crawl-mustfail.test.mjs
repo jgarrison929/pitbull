@@ -1188,6 +1188,7 @@ let htmlCases = 0;
     const splitRows = await crawl(browser2, stallBase, { pages: ["/split"], roles: ["foreman"], widths: [1280], deadlineMs: PAGE_DEADLINE_MS, signInDeadlineMs: SIGN_IN_DEADLINE_MS, log: runLog });
     const split = splitRows[0];
     assert.match(split.error, /watchdog step "networkidle"/);
+    assert.equal(split.watchdog, true);
     assert.ok(split.responseReceivedMs != null && split.responseReceivedMs < 400, `response ${split.responseReceivedMs} ${split.error}`);
     assert.ok(split.judgedLoadedMs >= PAGE_DEADLINE_MS, `judged ${split.judgedLoadedMs}`);
     assert.match(split.error, /server\/response \d+ ms, client\/harness \d+ ms after the response/);
@@ -1222,7 +1223,7 @@ let htmlCases = 0;
     assert.match(logged, /response-received \d+ ms, judged-loaded/);
     assert.match(logged, new RegExp(`summary: ${checks.length - failed}/${checks.length} checks passed, ${failed} failed`));
     assert.ok(failed >= 2 && failed < checks.length, `true check count includes the fails and the passes; failed ${failed} of ${checks.length}`);
-    lines.push(`FAILS as expected: watchdog hang → ${hung.error.split("; ")[0]}; split response ${split.responseReceivedMs} ms then client stall; #130 cap is one FAIL and company/card still ran; summary ${checks.length - failed}/${checks.length}`);
+    lines.push(`FAILS as expected: watchdog hang → ${hung.error.split("; ")[0]}; split response ${split.responseReceivedMs} ms then client stall (judged-loaded ${split.judgedLoadedMs} ms); #130 cap is one FAIL and company/card still ran; summary ${checks.length - failed}/${checks.length}`);
   } finally {
     await browser2.close();
     runLog.close();

@@ -114,16 +114,27 @@ export function snapshotTiming(timing, now = Date.now()) {
 }
 
 /**
+ * Whole milliseconds on `performance.now()` from `armedAt`, taken in the same turn
+ * the deadline timer is armed. Ceil keeps a sub-millisecond early wake from reading
+ * as deadline-1. A shorter timer still records that shorter time.
+ */
+export function deadlineElapsedMs(armedAt) {
+  return Math.max(0, Math.ceil(performance.now() - armedAt));
+}
+
+/**
  * Race `fn` against a hard timer. The timer does not use Playwright, so a frozen browser cannot
- * hold it. A late rejection from `fn` is swallowed once the timer has won.
+ * hold it. A late rejection from `fn` is swallowed once the timer has won. When the timer wins,
+ * `elapsedMs` is `deadlineElapsedMs` from the instant the timer was armed.
  */
 export function withPageDeadline(fn, deadlineMs) {
   return new Promise((resolve) => {
     let done = false;
+    const armedAt = performance.now();
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      resolve({ watchdog: true });
+      resolve({ watchdog: true, elapsedMs: deadlineElapsedMs(armedAt) });
     }, deadlineMs);
     Promise.resolve()
       .then(fn)
