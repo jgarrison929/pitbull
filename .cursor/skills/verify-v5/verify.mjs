@@ -8,7 +8,7 @@
 // Usage: node .cursor/skills/verify-v5/verify.mjs [--url URL] [--commit SHA] [--wait SECONDS] [--shots DIR]
 //        [--main-ci auto|on|off] [--max-green-age-hours 24] [--page-budget-ms 1500] [--self-check]
 //        [--rc SHA] [--rc-version 5.0.4] [--phone-checks] [--target staging|production]
-//        [--page-deadline-ms 30000] [--crawl-progress-every 1]
+//        [--page-deadline-ms 30000] [--crawl-progress-every 1] [--stall-threshold-ms 250]
 // A non-localhost --url (including the staging default) is refused unless --target staging|production or
 // PV_VERIFY_TARGET names the target explicitly (target-guard.mjs).
 // Writes evidence to .cursor/skills/verify-v5/evidence/<timestamp>/ and exits 1 on any failed check.
@@ -51,6 +51,7 @@ import { AXE_PASSES, AXE_THEMES, axePass, C4_OPTIONS, evaluateAxeRows, loadAxeSo
 import { crawl, contextFor, navCrawlPages, signInRole, CRAWL_ROLES, SPEC_504_SIZES, SPEC_504_THEMES, spec504LoadCount, crawl504Want, E1_EXTRA, e1ExtraCoverageFailures, themeFailures, CRAWL_WIDTHS, expectedNavLoads, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
 import { runDeadClick130 } from "./dead-click.mjs";
 import { parsePageDeadlineMs, parseProgressEvery } from "./page-timing.mjs";
+import { parseStallThresholdMs, STALL_LOG_NAME, startStallSampler } from "./stall.mjs";
 import { createRunLog } from "./stream-log.mjs";
 import { DRILL_ROLE_ACCESS, drillItemList, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillLoadPlan, expectedDrillLoads, loadSeedCrawlTargets, PART_C_CHECK_4, partCFailures, seedChildEnv } from "./drill.mjs";
 import { resolveDefaultCommit } from "./default-commit.mjs";
@@ -90,9 +91,11 @@ const isEntrypoint = (() => {
 if (isEntrypoint) await main();
 
 async function main() {
+let stallSampler = null;
 // Any crash prints one redacted line: never a DATABASE_URL, password or VERIFY_TOKEN from an error message.
 for (const ev of ["uncaughtException", "unhandledRejection"]) {
   process.on(ev, (error) => {
+    stallSampler?.stop();
     console.error(`verify-v5 crashed: ${redactText(String(error?.stack ?? error?.message ?? error), secretValues(process.env))}`);
     process.exit(1);
   });
@@ -122,6 +125,8 @@ const { values: args } = parseArgs({
     // Hard deadline per crawl navigation. Does not change --page-budget-ms.
     "page-deadline-ms": { type: "string", default: "30000" },
     "crawl-progress-every": { type: "string", default: "1" },
+    // Gaps between 100 ms stall-sampler ticks longer than this are logged. Does not change the rerun bar (20 s).
+    "stall-threshold-ms": { type: "string", default: "250" },
   },
 });
 
@@ -142,9 +147,11 @@ if (!["auto", "on", "off"].includes(args["main-ci"])) {
 }
 let pageDeadlineMs;
 let crawlProgressEvery;
+let stallThresholdMs;
 try {
   pageDeadlineMs = parsePageDeadlineMs(args["page-deadline-ms"]);
   crawlProgressEvery = parseProgressEvery(args["crawl-progress-every"]);
+  stallThresholdMs = parseStallThresholdMs(args["stall-threshold-ms"]);
 } catch (error) {
   console.error(error.message ?? error);
   process.exit(1);
@@ -227,6 +234,8 @@ mkdirSync(outDir, { recursive: true });
 
 const shotDir = args.shots ? path.resolve(args.shots) : outDir;
 mkdirSync(shotDir, { recursive: true });
+const stallLogPath = path.join(outDir, STALL_LOG_NAME);
+stallSampler = startStallSampler({ logPath: stallLogPath, thresholdMs: stallThresholdMs });
 /** Failed reset samples, crawl pages and drill-downs are captured here (evidence.mjs), secrets redacted. */
 const failureDir = path.join(outDir, "failures");
 /** Secret values (VERIFY_TOKEN, GH tokens, DATABASE_URL + password, …) never printed or written. */
@@ -258,6 +267,8 @@ const onCrawlRow = (row) => {
     slowestRequest: row.slowestRequest ?? null,
     watchdog: Boolean(row.watchdog) || /watchdog step/.test(String(row.error ?? "")),
     error: row.error ?? null,
+    edgeDurationMs: row.edgeDurationMs ?? row.edgeDuration ?? null,
+    attempts: row.attempts ?? null,
   }, SECRETS) + "\n");
 };
 /** Visible, non-failing results (e.g. main HEAD red). Printed as WARN and kept in result.json. */
@@ -542,7 +553,7 @@ async function navCrawl(browser) {
   };
   await step("nav crawl: 4 roles × pages × 320/390/768/1280", async () => {
     const rows = [];
-    const crawlOpts = { deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow };
+    const crawlOpts = { deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir };
     for (const [i, pass] of plan.entries()) rows.push(...(await crawl(browser, base, { pages: pass.pages, widths: pass.widths, shotDir: crawlShots, drill: i === 0 ? drill : undefined, schedule, phoneChecks, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, ...crawlOpts })));
     const failures = rows.filter((r) => !r.scheduleDenial).flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks }));
     navRowsForBanned = rows;
@@ -646,9 +657,9 @@ async function navCrawl(browser) {
       const heights = Object.fromEntries(SPEC_504_SIZES.map((s) => [s.width, s.height]));
       const rows = [];
       for (const theme of SPEC_504_THEMES) {
-        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow })));
+        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir })));
         // 5.0.4-e check 1: the 04-210 cost item page, PM and executive, 320×568 and 390×844.
-        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow })));
+        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir })));
       }
       const failures = [...themeFailures(rows), ...e1ExtraCoverageFailures(rows), ...rows.flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks: true }).map((f) => `${r.theme}: ${f}`))];
       rcSignals.crawlFailures = [...(rcSignals.crawlFailures ?? []), ...failures];
@@ -1172,6 +1183,8 @@ say(
     (warnings.length ? ` — ${warnings.map((w) => w.name).join("; ")}` : ""),
 );
 say(`${verified ? "VERIFIED" : "NOT VERIFIED"} ${base} at ${expectedFull}${warnings.length ? ` (${warnings.length} WARN)` : ""}`);
+stallSampler?.stop();
+if (stallSampler?.stalls.length) say(`stalls: ${stallSampler.stalls.length} logged in ${path.relative(repo, stallLogPath)}`);
 say(`evidence: ${path.relative(repo, outDir)}`);
 if (existsSync(failureDir)) say(`failure evidence: ${path.relative(repo, failureDir)} (${readdirSync(failureDir).filter((f) => f.endsWith(".json")).length} captures)`);
 if (shotDir !== outDir) say(`screenshots: ${shotDir}`);

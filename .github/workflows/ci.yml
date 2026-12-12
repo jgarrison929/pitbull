@@ -171,6 +171,7 @@ jobs:
     # #144 finished this job in 15m56s. The hang must-fail now uses a 1s page deadline
     # (the 30s default stays). The same file list still measured 15m11s locally, and with
     # this job's image setup that lands just past 16 minutes, so the cap is 17.
+    # stall-mustfail.test.mjs is in-process (no browser, no 25 s wait) and stays on this job.
     timeout-minutes: 17
     container:
       # Same tag+digest as .cursor/skills/verify-v5/Dockerfile (matches lockfile @playwright/test 1.64.1).
@@ -209,6 +210,7 @@ jobs:
           node .cursor/skills/verify-v5/field504-eval.test.mjs
           node .cursor/skills/verify-v5/confirm504-mustfail.test.mjs
           node .cursor/skills/verify-v5/spec504-probes-mustfail.test.mjs
+          node .cursor/skills/verify-v5/stall-mustfail.test.mjs
 
   v5:
     name: v5 (lint, typecheck, test, build, e2e)
