@@ -4,7 +4,7 @@ import path from "node:path";
 import { BODY_FONT_SELECTOR, classifyClip, COST_CATEGORY_FILTERS, COST_CATEGORY_JUNK, crawlPathname, EMPTY_STATE, ERROR_BOUNDARY_SELECTOR, evaluateCrawlRow, MIN_BODY_FONT_PX, MIN_INPUT_FONT_PX, MIN_SECONDARY_FONT_PX, MIN_TAP_PX, PAGE_BUDGET_MS, PHONE_MAX_PX, PHONE_OVERFLOW_WIDTHS, secondaryReachable, textHasMoney, FIGURE_GUARD, FIGURE_EXCEPTIONS, COMPANY_NAME, NAME_SELECTOR, srOnlyHidden, isRollupToggle } from "./checks.mjs";
 import { costItemPlanLinks, discoverDrillLinks, DRILL_ROLE_ACCESS, drillDiscoveryFailures, drillPath, partCItemFor } from "./drill.mjs";
 import { captureFailure, secretValues, startFailureRecorder } from "./evidence.mjs";
-import { bindNavTiming, createNavTiming, DEFAULT_PAGE_DEADLINE_MS, formatCrawlLog, snapshotTiming, timingFields, watchdogMessage, withPageDeadline } from "./page-timing.mjs";
+import { bindNavTiming, crawlTimingEvidence, createNavTiming, DEFAULT_PAGE_DEADLINE_MS, formatCrawlLog, navTimingMiss, navTimingMissReason, readBrowserNavTiming, snapshotTiming, timingFields, watchdogMessage, withPageDeadline } from "./page-timing.mjs";
 import { formatFreezeReport, settleCheckRow } from "./stall.mjs";
 
 export const CRAWL_ROLES = ["executive", "pm", "superintendent", "foreman"];
@@ -667,8 +667,8 @@ const measureDom = new Function(
     "return (" + scanPage.toString() + ")(arg, classifyClip, secondaryReachable, textHasMoney, jobStripHits, closedDetails, srOnlyHidden, isRollupToggle);",
 );
 
-/** Full navigation to base+p; time is wall clock from goto until network idle (includes Playwright's 500 ms idle window). That instant is judged-loaded and idleMs. The document response time is recorded separately and does not change the budget. */
-export async function measurePage(page, base, p, sink, { width, role, shotDir, phoneChecks = false, timing = null, deadlineMs = DEFAULT_PAGE_DEADLINE_MS } = {}) {
+/** Full navigation to base+p; time is wall clock from goto until network idle (includes Playwright's 500 ms idle window). That instant is judged-loaded and idleMs. The document response time is recorded separately and does not change the budget. When idleMs is already over budgetMs, one page.evaluate reads Navigation Timing and resource entries. On-budget loads skip that read. */
+export async function measurePage(page, base, p, sink, { width, role, shotDir, phoneChecks = false, timing = null, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, budgetMs = null } = {}) {
   const clock = timing ?? createNavTiming();
   sink.responses.length = 0;
   sink.console.length = 0;
@@ -706,6 +706,12 @@ export async function measurePage(page, base, p, sink, { width, role, shotDir, p
   await phase("networkidle", () => page.waitForLoadState("networkidle", { timeout: navTimeout }));
   const idleMs = Date.now() - t0;
   clock.step = null;
+  // Already over budget: one evaluate for Navigation Timing. It is not part of idleMs, and on-budget rows skip it.
+  let browserTiming = {};
+  if (Number.isFinite(budgetMs) && idleMs > budgetMs) {
+    browserTiming = await phase("nav-timing", () => readBrowserNavTiming(page));
+    clock.step = null;
+  }
   const dom = await page.evaluate(measureDom, {
     intendedW: width ?? page.viewportSize()?.width ?? 1280,
     emptySrc: EMPTY_STATE.source,
@@ -760,6 +766,7 @@ export async function measurePage(page, base, p, sink, { width, role, shotDir, p
     loadMs,
     idleMs,
     ...fields,
+    ...browserTiming,
     judgedLoadedMs: idleMs,
     responses4xx5xx: [...sink.responses],
     consoleErrors: [...sink.console],
@@ -843,6 +850,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         pendingWait: row?.pendingWait ?? null,
         slowestPending: row?.slowestPending ?? null,
         slowestRequest: row?.slowestRequest ?? null,
+        ...crawlTimingEvidence(row, budgetMs),
       });
       const capture = (kind, label, reason, more = {}) =>
         captureFailure(page, { dir: evidence.dir, kind, label: `${role}-w${width}-${label}`, reason, recorder: failureRecorder, mark, secrets, extra: { role, width, ...more } }).catch(() => null);
@@ -864,6 +872,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
             pendingWait: snap.pendingWait ?? { name: step, elapsedMs },
             slowestPending: snap.slowestPending,
             slowestRequest: snap.slowestRequest,
+            ...navTimingMiss(elapsedMs, budgetMs, navTimingMissReason({ step, responseReceivedMs: snap.responseReceivedMs })),
           }, theme, height,
         });
       };
@@ -876,7 +885,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         clock.stepStartedAt = clock.navStartedAt;
         const shot = shotDir && theme ? path.join(shotDir, theme) : shotDir;
         const raced = await withPageDeadline(
-          () => measurePage(page, base, href, sink, { width, role, shotDir: shot, phoneChecks, timing: clock, deadlineMs }),
+          () => measurePage(page, base, href, sink, { width, role, shotDir: shot, phoneChecks, timing: clock, deadlineMs, budgetMs }),
           deadlineMs,
         );
         if (raced.watchdog) {
@@ -890,19 +899,23 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           const elapsedMs = Math.max(0, Date.now() - (clock.navStartedAt ?? Date.now()));
           const snap = snapshotTiming(clock);
           const message = `load threw: ${String(raced.error?.message ?? raced.error).split("\n")[0]}`;
-          if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message, timingExtra({ navStartedAt: clock.navStartedAt ? new Date(clock.navStartedAt).toISOString() : null, responseReceivedMs: snap.responseReceivedMs, judgedLoadedMs: elapsedMs, pendingWait: snap.pendingWait, slowestPending: snap.slowestPending, slowestRequest: snap.slowestRequest }));
+          const thrownTiming = {
+            navStartedAt: clock.navStartedAt ? new Date(clock.navStartedAt).toISOString() : null,
+            responseReceivedMs: snap.responseReceivedMs,
+            judgedLoadedMs: elapsedMs,
+            idleMs: elapsedMs,
+            pendingWait: snap.pendingWait,
+            slowestPending: snap.slowestPending,
+            slowestRequest: snap.slowestRequest,
+            ...navTimingMiss(elapsedMs, budgetMs, navTimingMissReason({ step: clock.step, responseReceivedMs: snap.responseReceivedMs })),
+          };
+          if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message, timingExtra(thrownTiming));
           return failedRow({
             role, width, path: href, error: message,
             extra: {
               ...extra,
               gotoTimeout: /timeout/i.test(message),
-              navStartedAt: clock.navStartedAt ? new Date(clock.navStartedAt).toISOString() : null,
-              responseReceivedMs: snap.responseReceivedMs,
-              judgedLoadedMs: elapsedMs,
-              idleMs: elapsedMs,
-              pendingWait: snap.pendingWait,
-              slowestPending: snap.slowestPending,
-              slowestRequest: snap.slowestRequest,
+              ...thrownTiming,
             },
             theme, height: page.viewportSize()?.height ?? height,
           });
@@ -983,7 +996,17 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
             : `sign-in as ${role} threw: ${String(signed.error?.message ?? signed.error).split("\n")[0]}`;
           if (evidence) await Promise.race([capture("crawl", "/login", message, sample ? timingExtra(sample) : {}), sleep(1000)]);
           const signInExtra = sample
-            ? { watchdog: true, navStartedAt: sample.navStartedAt, responseReceivedMs: sample.responseReceivedMs, judgedLoadedMs: sample.judgedLoadedMs, idleMs: sample.idleMs, pendingWait: sample.pendingWait, slowestPending: sample.slowestPending, slowestRequest: sample.slowestRequest }
+            ? {
+                watchdog: true,
+                navStartedAt: sample.navStartedAt,
+                responseReceivedMs: sample.responseReceivedMs,
+                judgedLoadedMs: sample.judgedLoadedMs,
+                idleMs: sample.idleMs,
+                pendingWait: sample.pendingWait,
+                slowestPending: sample.slowestPending,
+                slowestRequest: sample.slowestRequest,
+                ...(sample.navTimingReason ? { navTiming: null, navTimingReason: sample.navTimingReason } : {}),
+              }
             : {};
           for (const p of pages) {
             const first = failedRow({ role, width, path: p, error: message, theme, height, extra: signInExtra });
@@ -1045,7 +1068,17 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
                 const href = pages[n];
                 const first = failedRow({
                   role, width, path: href, error: sample.error, theme, height,
-                  extra: { watchdog: true, navStartedAt: sample.navStartedAt, responseReceivedMs: sample.responseReceivedMs, judgedLoadedMs: sample.judgedLoadedMs, idleMs: sample.idleMs, pendingWait: sample.pendingWait, slowestPending: sample.slowestPending, slowestRequest: sample.slowestRequest },
+                  extra: {
+                    watchdog: true,
+                    navStartedAt: sample.navStartedAt,
+                    responseReceivedMs: sample.responseReceivedMs,
+                    judgedLoadedMs: sample.judgedLoadedMs,
+                    idleMs: sample.idleMs,
+                    pendingWait: sample.pendingWait,
+                    slowestPending: sample.slowestPending,
+                    slowestRequest: sample.slowestRequest,
+                    ...(sample.navTimingReason ? { navTiming: null, navTimingReason: sample.navTimingReason } : {}),
+                  },
                 });
                 emit(await consider(first, () => rerunLoad(href, {}, first)));
               }

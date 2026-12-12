@@ -1,7 +1,8 @@
 // Per-page clock for the nav crawl. The 1,500 ms budget stays on judged-loaded time (goto → network
 // idle), the same instant idleMs has always measured. response-received is diagnostic: it is when
 // the main document response arrived, so a stall after a fast response is visible as client/harness
-// time. Nothing here changes a pass rule.
+// time. Over-budget rows also print Navigation Timing and the slowest resource entries. Nothing
+// here changes a pass rule.
 
 export const DEFAULT_PAGE_DEADLINE_MS = 30_000;
 export const CRAWL_PROGRESS_EVERY = 1;
@@ -160,6 +161,154 @@ export function edgeDurationClause(row) {
   return `edge: ${Math.round(n)} ms`;
 }
 
+const NAV_FIELDS = ["responseStart", "responseEnd", "domContentLoadedEventEnd", "loadEventEnd"];
+
+function sanitizeReason(reason) {
+  const text = String(reason ?? "").replace(/[()]/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
+  return text || "timing entries unavailable";
+}
+
+/** Top 5 resource entries by duration. Incomplete entries are dropped. */
+export function slowestResources(list) {
+  if (!Array.isArray(list)) return [];
+  const clean = [];
+  for (const r of list) {
+    if (!r || typeof r.name !== "string" || !r.name.trim()) continue;
+    const duration = Number(r.duration);
+    const startTime = Number(r.startTime);
+    const transferSize = Number(r.transferSize);
+    if (!Number.isFinite(duration) || !Number.isFinite(startTime) || !Number.isFinite(transferSize)) continue;
+    const initiator = String(r.initiatorType ?? "none").replace(/\s+/g, " ").trim() || "none";
+    clean.push({
+      name: r.name.replace(/\s+/g, " ").trim(),
+      initiatorType: initiator,
+      startTime,
+      duration,
+      transferSize,
+    });
+  }
+  clean.sort((a, b) => b.duration - a.duration || a.startTime - b.startTime || a.name.localeCompare(b.name));
+  return clean.slice(0, 5);
+}
+
+/**
+ * Navigation Timing numbers for one load. Derived body transfer and client work come from the
+ * four timestamps (responseEnd − responseStart, loadEventEnd − responseEnd), not from any
+ * precomputed fields on the object. Returns null when any of the four is missing.
+ */
+export function normalizeNavTiming(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const nums = {};
+  for (const key of NAV_FIELDS) {
+    const n = Number(raw[key]);
+    if (!Number.isFinite(n)) return null;
+    nums[key] = n;
+  }
+  return {
+    responseStart: nums.responseStart,
+    responseEnd: nums.responseEnd,
+    domContentLoadedEventEnd: nums.domContentLoadedEventEnd,
+    loadEventEnd: nums.loadEventEnd,
+    bodyTransferMs: nums.responseEnd - nums.responseStart,
+    clientWorkMs: nums.loadEventEnd - nums.responseEnd,
+    resources: slowestResources(raw.resources),
+  };
+}
+
+function reasonForMissingNavTiming(row) {
+  const explicit = row?.navTimingReason ?? (typeof row?.navTiming?.reason === "string" ? row.navTiming.reason : "");
+  if (typeof explicit === "string" && explicit.trim()) return sanitizeReason(explicit);
+  if (row?.navTiming && typeof row.navTiming === "object") return "navigation timing entry incomplete";
+  if (row?.loadFailed || row?.watchdog || /watchdog/.test(String(row?.error ?? ""))) return "page never loaded";
+  return "timing entries unavailable";
+}
+
+/** Normalized timing, or null plus the reason the entries are missing. */
+export function presentedNavTiming(row) {
+  const timing = normalizeNavTiming(row?.navTiming);
+  if (timing) return { navTiming: timing, navTimingReason: null };
+  return { navTiming: null, navTimingReason: reasonForMissingNavTiming(row) };
+}
+
+function formatResource(r) {
+  return `name ${r.name}, initiatorType ${r.initiatorType}, startTime ${ms(r.startTime)}, duration ${ms(r.duration)}, transferSize ${Math.round(r.transferSize)}`;
+}
+
+/**
+ * Navigation Timing block for an over-budget row. Four timestamps from
+ * performance.getEntriesByType("navigation"), body transfer, client work, and the five slowest
+ * resource entries. Missing entries print `nav-timing: n/a` and the reason.
+ */
+export function navTimingClause(row) {
+  const presented = presentedNavTiming(row);
+  if (!presented.navTiming) return `nav-timing: n/a (${presented.navTimingReason})`;
+  const t = presented.navTiming;
+  const resources = t.resources.length ? t.resources.map(formatResource).join(" | ") : "none";
+  return `nav-timing: responseStart ${ms(t.responseStart)}, responseEnd ${ms(t.responseEnd)}, domContentLoadedEventEnd ${ms(t.domContentLoadedEventEnd)}, loadEventEnd ${ms(t.loadEventEnd)}; body transfer ${ms(t.bodyTransferMs)}; client work ${ms(t.clientWorkMs)}; slowest resources: ${resources}`;
+}
+
+/** Fields merged into pages.jsonl and failure-capture JSON. Empty for an on-budget row. */
+export function crawlTimingEvidence(row, budgetMs) {
+  const judged = Number.isFinite(row?.judgedLoadedMs) ? row.judgedLoadedMs : row?.idleMs;
+  if (!(Number.isFinite(judged) && Number.isFinite(budgetMs) && judged > budgetMs)) return {};
+  const presented = presentedNavTiming(row);
+  if (presented.navTiming) return { navTiming: presented.navTiming };
+  return { navTiming: null, navTimingReason: presented.navTimingReason };
+}
+
+/** Attach a missing-timing reason only when this load is already over the budget. */
+export function navTimingMiss(elapsedMs, budgetMs, reason = "page never loaded") {
+  if (!(Number.isFinite(elapsedMs) && Number.isFinite(budgetMs) && elapsedMs > budgetMs)) return {};
+  return { navTiming: null, navTimingReason: sanitizeReason(reason) };
+}
+
+/** Why a load that never returned timing entries has none. */
+export function navTimingMissReason({ step, responseReceivedMs } = {}) {
+  if (step === "nav-timing") return "navigation timing read did not finish";
+  if (responseReceivedMs == null || step === "goto" || step === "navigation" || step === "sign-in") return "page never loaded";
+  return "timing entries unavailable";
+}
+
+/**
+ * One page.evaluate. Reads navigation timing and resource entries. Sorting to the five slowest
+ * happens in Node so an injected row and a live page share one rule.
+ */
+export function collectNavigationTimingInPage() {
+  const nav = performance.getEntriesByType("navigation")[0];
+  if (!nav) return { reason: "no navigation timing entry" };
+  const resources = [];
+  for (const r of performance.getEntriesByType("resource")) {
+    resources.push({
+      name: r.name,
+      initiatorType: r.initiatorType,
+      startTime: r.startTime,
+      duration: r.duration,
+      transferSize: r.transferSize,
+    });
+  }
+  return {
+    responseStart: nav.responseStart,
+    responseEnd: nav.responseEnd,
+    domContentLoadedEventEnd: nav.domContentLoadedEventEnd,
+    loadEventEnd: nav.loadEventEnd,
+    resources,
+  };
+}
+
+export async function readBrowserNavTiming(page) {
+  try {
+    const raw = await page.evaluate(collectNavigationTimingInPage);
+    if (!raw || typeof raw !== "object" || raw.reason) {
+      return { navTiming: null, navTimingReason: sanitizeReason(raw?.reason || "no navigation timing entry") };
+    }
+    const timing = normalizeNavTiming(raw);
+    if (!timing) return { navTiming: null, navTimingReason: "navigation timing entry incomplete" };
+    return { navTiming: timing };
+  } catch (error) {
+    return { navTiming: null, navTimingReason: sanitizeReason(String(error?.message ?? error).split("\n")[0]) };
+  }
+}
+
 /**
  * Diagnostic clause. Empty when the row has no timing fields, so older rows keep their wording.
  * Over-budget and watchdog rows that carry the fields name server time, client/harness time, and
@@ -191,16 +340,17 @@ export function formatCrawlLog(row, budgetMs) {
   const over = Number.isFinite(judged) && Number.isFinite(budgetMs) && judged > budgetMs;
   const watchdog = Boolean(row.watchdog) || /watchdog/.test(row.error ?? "");
   const edge = over ? `; ${edgeDurationClause(row)}` : "";
+  const nav = over ? `; ${navTimingClause(row)}` : "";
   if (row.responseReceivedMs === undefined && !Number.isFinite(row.judgedLoadedMs) && !watchdog) {
     const base = `crawl ${where}${row.error ? ` ${row.error}` : ""}`;
-    return over ? `${base}${edge}` : base;
+    return over ? `${base}${edge}${nav}` : base;
   }
   const showSplit = over || watchdog;
   const clause = showSplit
     ? pageTimingClause({ ...row, judgedLoadedMs: Number.isFinite(judged) ? judged : row.judgedLoadedMs })
     : `response-received ${row.responseReceivedMs == null ? "none" : ms(row.responseReceivedMs)}, judged-loaded ${ms(judged)}`;
   const tag = watchdog ? "watchdog " : over ? "over-budget " : "";
-  return `crawl ${tag}${where} ${clause}${edge}`.replace(/[ \t]+/g, " ").trim();
+  return `crawl ${tag}${where} ${clause}${edge}${nav}`.replace(/[ \t]+/g, " ").trim();
 }
 
 export function watchdogMessage({ role, width, url, elapsedMs, step, pageUrl, deadlineMs, snap }) {
