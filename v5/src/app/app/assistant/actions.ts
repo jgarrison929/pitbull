@@ -3,9 +3,22 @@
 import { revalidatePath } from "next/cache";
 import { examples, route, type JobArgs } from "@/lib/assistant/route";
 import type { CoLineInput } from "@/lib/change-order";
+import { trackDbQueries } from "@/db";
 import { isActionName, run } from "@/server/assistant/actions";
 import { getPortfolio } from "@/server/data";
 import { requireUser } from "@/server/session";
+import {
+  beginActionTiming,
+  noteActionEnd,
+  noteAuth,
+  noteDb,
+} from "@/server/server-timing";
+
+const TIMED_ACTIONS = new Set([
+  "progressClaim.lock",
+  "dailyPlan.approve",
+  "changeOrder.approve",
+]);
 
 export type AskState = { help?: string; error?: string };
 
@@ -138,21 +151,28 @@ async function executeFormAction(formData: FormData): Promise<ActionState> {
   const action = formData.get("action");
   const label = String(formData.get("label") ?? action);
   if (!isActionName(action)) return {};
-  const user = await requireUser();
-  const { result } = await run(
-    user,
-    `${label} (button)`,
-    action,
-    argsFromForm(formData),
-  );
-  revalidatePath("/app", "layout");
-  return {
-    summary: result.summary,
-    ...(result.errors ? { errors: result.errors } : {}),
-    ...(result.detailLines?.length
-      ? { detailLines: result.detailLines }
-      : {}),
-  };
+  const timed = TIMED_ACTIONS.has(action);
+  if (timed) beginActionTiming();
+  try {
+    const authAt = performance.now();
+    const user = await requireUser();
+    if (timed) noteAuth(performance.now() - authAt);
+    const tracked = await trackDbQueries(() =>
+      run(user, `${label} (button)`, action, argsFromForm(formData)),
+    );
+    if (timed) noteDb(tracked.stmts, tracked.ms);
+    const { result } = tracked.value;
+    revalidatePath("/app", "layout");
+    return {
+      summary: result.summary,
+      ...(result.errors ? { errors: result.errors } : {}),
+      ...(result.detailLines?.length
+        ? { detailLines: result.detailLines }
+        : {}),
+    };
+  } finally {
+    if (timed) noteActionEnd();
+  }
 }
 
 /** Plain form action for lock / submit / report buttons. */

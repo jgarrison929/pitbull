@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import dns from "node:dns";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -6,11 +7,7 @@ import {
   databaseConnectionString,
   databaseUrlHost,
 } from "./database-url";
-import {
-  DEFAULT_DB_POOL_MAX,
-  PROXY_DB_POOL_MAX,
-  dbPoolMaxFromEnv,
-} from "./pool-config";
+import { dbPoolMaxFromEnv } from "./pool-config";
 import * as schema from "./schema";
 
 export type Db = ReturnType<typeof drizzle<typeof schema>>;
@@ -31,6 +28,21 @@ let db: Db | null = null;
 let sqlClient: ReturnType<typeof postgres> | null = null;
 let queryCount = 0;
 let dnsPreferV4Applied = false;
+
+type DbTrack = { stmts: number; ms: number };
+const dbTrack = new AsyncLocalStorage<DbTrack>();
+
+/**
+ * Count and time SQL issued while `fn` runs. Concurrent requests keep their
+ * own totals. Statement time includes waiting for a pooled connection.
+ */
+export async function trackDbQueries<T>(
+  fn: () => Promise<T>,
+): Promise<{ value: T; stmts: number; ms: number }> {
+  const box: DbTrack = { stmts: 0, ms: 0 };
+  const value = await dbTrack.run(box, fn);
+  return { value, stmts: box.stmts, ms: Math.round(box.ms) };
+}
 
 /** Count of SQL statements issued through the shared client (tests / perf). */
 export function getDbQueryCount() {
@@ -143,7 +155,32 @@ function wrapClient(client: ReturnType<typeof postgres>) {
     // Sync RTT: serializes parallel callers (pessimistic vs real network overlap)
     // but preserves ThenableQuery (.values / transactions).
     if (delay > 0) sleepSync(delay);
-    return originalUnsafe(query, params as never, opts as never);
+    // Drizzle calls unsafe with prepare: false, so every parameterized
+    // statement is Parse/Describe then Bind/Execute (two RTTs, and the
+    // connection stays busy for both). Cache the statement instead: the
+    // first call on a connection describes, later calls are one Bind.
+    // Simple-protocol writes pass { simple: true } and must stay unprepared.
+    const options = (opts ?? {}) as { simple?: boolean; prepare?: boolean };
+    const simple = options.simple === true;
+    const track = dbTrack.getStore();
+    const started = track ? performance.now() : 0;
+    const pending = originalUnsafe(
+      query,
+      params as never,
+      { ...options, prepare: simple ? false : true } as never,
+    );
+    if (track) {
+      track.stmts += 1;
+      void Promise.resolve(pending).then(
+        () => {
+          track.ms += performance.now() - started;
+        },
+        () => {
+          track.ms += performance.now() - started;
+        },
+      );
+    }
+    return pending;
   }) as typeof client.unsafe;
   return client;
 }
@@ -167,14 +204,27 @@ function openDb(url: string): Db | null {
     poolMaxLogged = true;
   }
   try {
-    sqlClient = wrapClient(
-      postgres(connectionString, {
-        max,
-        idle_timeout: 0,
-        max_lifetime: 60 * 30,
-        connect_timeout: 10,
-      }),
-    );
+    const raw = postgres(connectionString, {
+      max,
+      // 0 disables the idle and lifetime timers. Recycling a warm pool
+      // under a slow link makes the next statement pay a multi-RTT handshake.
+      idle_timeout: 0,
+      max_lifetime: 0,
+      connect_timeout: 10,
+      keep_alive: 15,
+    });
+    // Open every slot now. postgres.js otherwise starts a new TCP session
+    // whenever all live connections are busy and `max` is not reached, and
+    // that handshake is several RTTs. Queries that arrive during warm-up
+    // queue on those connecting sockets instead of opening more.
+    const warming: Promise<unknown>[] = [];
+    for (let i = 0; i < max; i++) warming.push(raw`select 1`);
+    // Static text only. A failed warm (bad password, special characters) must
+    // not echo the driver error — that string can carry the user or password.
+    void Promise.all(warming).catch(() => {
+      console.error("[db] pool warm failed");
+    });
+    sqlClient = wrapClient(raw);
     db = drizzle(sqlClient, { schema });
     return db;
   } catch (err) {

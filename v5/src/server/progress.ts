@@ -1,9 +1,8 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { requireDb, type Db } from "@/db";
+import { requireDb } from "@/db";
 import {
-  costEntries,
   costItemMilestones,
   costItems,
   crews,
@@ -27,11 +26,12 @@ import {
   recordPlanEvent,
   type PlanActor,
 } from "@/server/plan-events";
-import { laborRateForPlan, planLaborRateCentsSql } from "@/server/plans";
+import { planLaborRateCentsSql } from "@/server/plans";
 import { jobRefPredicate } from "@/server/job-ref";
 import { getSeedClock } from "@/server/seed-clock";
+import { dollarQuote, simpleQuery } from "@/server/simple-query";
 
-type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+export { approveDailyReport } from "@/server/report-approve";
 
 export type { PlanActor };
 
@@ -332,193 +332,6 @@ export function planDateAsTimestamp(planDate: string): Date {
   return new Date(`${planDate}T12:00:00.000Z`);
 }
 
-/**
- * Superintendent approve: post pending hours/qty to cost **once**, dated by plan date.
- * Concurrent double-approve is safe: only one transaction wins the status flip.
- */
-export async function approveDailyReport(
-  companyId: string,
-  planId: string,
-  actor: PlanActor,
-  now = getSeedClock(),
-) {
-  const db = requireDb();
-  const userId = actor.userId;
-  if (!userId) return { ok: false as const, reason: "not-found" as const };
-  return db.transaction(async (tx) => {
-    const [plan] = await tx
-      .select()
-      .from(dailyPlans)
-      .where(
-        and(eq(dailyPlans.id, planId), eq(dailyPlans.companyId, companyId)),
-      );
-    if (!plan) return { ok: false as const, reason: "not-found" as const };
-    if (plan.status === "approved") {
-      return {
-        ok: true as const,
-        already: true as const,
-        postedMh: 0,
-        postedCents: 0,
-        rateCents: 0,
-        postedQtyByUnit: {} as Record<string, number>,
-        lines: 0,
-      };
-    }
-    if (plan.status !== "reported") {
-      return {
-        ok: false as const,
-        reason: "wrong-status" as const,
-        status: plan.status,
-      };
-    }
-
-    // Claim the approve: only one concurrent call flips reported → approved.
-    const claimed = await tx
-      .update(dailyPlans)
-      .set({
-        status: "approved",
-        approvedAt: now,
-        approvedById: userId,
-        returnReason: null,
-        returnedAt: null,
-      })
-      .where(
-        and(
-          eq(dailyPlans.id, planId),
-          eq(dailyPlans.companyId, companyId),
-          eq(dailyPlans.status, "reported"),
-        ),
-      )
-      .returning({ id: dailyPlans.id });
-    if (!claimed.length) {
-      // Lost the race — another approve already posted.
-      return {
-        ok: true as const,
-        already: true as const,
-        postedMh: 0,
-        postedCents: 0,
-        rateCents: 0,
-        postedQtyByUnit: {} as Record<string, number>,
-        lines: 0,
-      };
-    }
-
-    await recordPlanEvent(tx, {
-      companyId,
-      planId,
-      kind: "approved",
-      actor,
-      at: now,
-    });
-
-    const rateCents = await laborRateForPlan(tx, planId);
-    const entryAt = planDateAsTimestamp(plan.planDate);
-    const rows = await tx
-      .select({
-        line: dailyPlanLines,
-        item: costItems,
-      })
-      .from(dailyPlanLines)
-      .innerJoin(costItems, eq(costItems.id, dailyPlanLines.costItemId))
-      .where(
-        and(
-          eq(dailyPlanLines.companyId, companyId),
-          eq(dailyPlanLines.planId, planId),
-        ),
-      );
-
-    let postedMh = 0;
-    let postedCents = 0;
-    const postedQtyByUnit: Record<string, number> = {};
-    const touchedItems = new Set<string>();
-
-    for (const { line, item } of rows) {
-      if (line.reportedHoursTenths == null && line.reportedQtyMilli == null) {
-        continue;
-      }
-      const manHours = (line.reportedHoursTenths ?? 0) / 10;
-      const qtyMilli = line.reportedQtyMilli ?? 0;
-
-      // Guard: never double-insert for the same plan line.
-      const prior = await tx
-        .select({ id: costEntries.id })
-        .from(costEntries)
-        .where(
-          and(
-            eq(costEntries.companyId, companyId),
-            eq(costEntries.sourcePlanLineId, line.id),
-          ),
-        )
-        .limit(1);
-      if (prior.length) continue;
-
-      const amount = laborCents(manHours, rateCents);
-      await tx.insert(costEntries).values({
-        id: randomUUID(),
-        companyId,
-        costItemId: item.id,
-        kind: "labor",
-        hoursTenths: Math.round(manHours * 10),
-        rateCents,
-        amountCents: amount,
-        note:
-          manHours > 0
-            ? `Approved: ${line.activity}`
-            : "approved-mh",
-        sourcePlanLineId: line.id,
-        at: entryAt,
-      });
-      postedMh += manHours;
-      postedCents += amount;
-
-      if (item.evMethod === "units") {
-        if (qtyMilli !== 0) {
-          await tx
-            .update(costItems)
-            .set({
-              installedQtyMilli: sql`${costItems.installedQtyMilli} + ${qtyMilli}`,
-            })
-            .where(
-              and(
-                eq(costItems.id, item.id),
-                eq(costItems.companyId, companyId),
-              ),
-            );
-          postedQtyByUnit[item.unit] =
-            (postedQtyByUnit[item.unit] ?? 0) + qtyMilli;
-        }
-        await tx.insert(costEntries).values({
-          id: randomUUID(),
-          companyId,
-          costItemId: item.id,
-          kind: "other",
-          hoursTenths: qtyMilli,
-          amountCents: 0,
-          note: "approved-qty",
-          sourcePlanLineId: line.id,
-          at: entryAt,
-        });
-      }
-
-      touchedItems.add(item.id);
-    }
-
-    for (const itemId of touchedItems) {
-      await refreshCostItemActuals(tx, companyId, itemId, now);
-    }
-
-    return {
-      ok: true as const,
-      already: false as const,
-      postedMh,
-      postedCents,
-      rateCents,
-      postedQtyByUnit,
-      lines: rows.length,
-      planDate: plan.planDate,
-    };
-  });
-}
 
 /**
  * Superintendent return: send reported work back to the foreman with a reason.
@@ -613,45 +426,6 @@ export async function issueDailyPlan(
   });
 }
 
-async function refreshCostItemActuals(
-  tx: Tx,
-  companyId: string,
-  costItemId: string,
-  asOf: Date,
-) {
-  const [sum] = await tx
-    .select({
-      total: sql<number>`coalesce(sum(${costEntries.amountCents}), 0)::bigint`,
-    })
-    .from(costEntries)
-    .where(
-      and(
-        eq(costEntries.companyId, companyId),
-        eq(costEntries.costItemId, costItemId),
-      ),
-    );
-  const [item] = await tx
-    .select()
-    .from(costItems)
-    .where(
-      and(eq(costItems.id, costItemId), eq(costItems.companyId, companyId)),
-    );
-  if (!item) return;
-  const plannedCents = plannedValueCents(
-    currentBudgetCents(item),
-    item.plannedStartOn,
-    item.plannedFinishOn,
-    asOf,
-  );
-  await tx
-    .update(costItems)
-    .set({
-      actualCents: Number(sum?.total ?? 0),
-      plannedCents,
-    })
-    .where(eq(costItems.id, costItemId));
-}
-
 function asNumber(value: unknown): number {
   if (typeof value === "number") return value;
   if (typeof value === "bigint") return Number(value);
@@ -698,34 +472,6 @@ type LockAudit = {
   requestedJob: string;
 };
 
-/** Quote a value for a simple-protocol query (one round trip, no bind). */
-function dollarQuote(value: string): string {
-  let tag = "q";
-  while (value.includes(`$${tag}$`)) tag += "x";
-  return `$${tag}$${value}$${tag}$`;
-}
-
-/**
- * Simple protocol: one Query message, one round trip. Parameterized unnamed
- * statements are Parse/Describe then Bind/Execute, and those two legs do not
- * pipeline on a single connection.
- */
-async function simpleQuery(query: string): Promise<Record<string, unknown>[]> {
-  const client = (
-    requireDb() as unknown as {
-      session: {
-        client: {
-          unsafe: (
-            query: string,
-            params: unknown[],
-            options: { simple: boolean },
-          ) => Promise<Record<string, unknown>[]>;
-        };
-      };
-    }
-  ).session.client;
-  return client.unsafe(query, [], { simple: true });
-}
 
 /**
  * Lock the open draft progress claim for a job.
