@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { edgeDurationClause, pageTimingClause } from "./page-timing.mjs";
+import { edgeDurationClause, navTimingClause, pageTimingClause } from "./page-timing.mjs";
 
 /** Trust-bar banned words, matched case-insensitively against visible text (innerText). */
 export const BANNED_VISIBLE = [
@@ -621,7 +621,12 @@ export function evaluateCrawlRow(row, { budgetMs = PAGE_BUDGET_MS, phoneChecks =
   const where = `${row.role}@${row.width} ${row.path}`;
   const page = pageOf(row);
   // S1: a load that threw is a FAIL row with its error, never a silent pass. Nothing else on it was measured.
-  if (row.loadFailed) return [`${where}: ${row.error ?? "load failed"}`];
+  if (row.loadFailed) {
+    const judged = Number.isFinite(row.judgedLoadedMs) ? row.judgedLoadedMs : row.idleMs;
+    const over = Number.isFinite(judged) && Number.isFinite(budgetMs) && judged > budgetMs;
+    const base = `${where}: ${row.error ?? "load failed"}`;
+    return [over ? `${base}; ${navTimingClause(row)}` : base];
+  }
   if (row.error) f.push(`${where}: ${row.error}`);
   if (row.status !== 200) f.push(`${where}: navigation HTTP ${row.status}`);
   if (row.final && crawlLandedOff(row.path, row.final)) f.push(`${where}: landed on ${row.final}`);
@@ -633,10 +638,11 @@ export function evaluateCrawlRow(row, { budgetMs = PAGE_BUDGET_MS, phoneChecks =
   for (const h of bannedHits(row.text)) f.push(`${where}: banned "${h.match}" (${h.id})`);
   if (!(row.overflowPx <= 0)) f.push(`${where}: horizontal overflow ${row.overflowPx}px`);
   // The budget is judged-loaded time (idleMs, goto → network idle). The timing clause is diagnostic.
-  // Over-budget rows also name the edge/server duration (`edge: n/a` when no source supplied one).
+  // Over-budget rows also name the edge/server duration (`edge: n/a` when no source supplied one)
+  // and the Navigation Timing split (`nav-timing: n/a` when the entries were not collected).
   if (!(row.idleMs <= budgetMs)) {
     const clause = pageTimingClause(row);
-    f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget${clause ? `; ${clause}` : ""}; ${edgeDurationClause(row)}`);
+    f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget${clause ? `; ${clause}` : ""}; ${edgeDurationClause(row)}; ${navTimingClause(row)}`);
   }
   f.push(...foremanCategoryCpiWords(row));
   for (const h of row.emptyHits ?? []) {

@@ -50,7 +50,7 @@ import { demoPathPass, evaluateDemoPath, doneStatePass, evaluateDoneState, evalu
 import { AXE_PASSES, AXE_THEMES, axePass, C4_OPTIONS, evaluateAxeRows, loadAxeSource } from "./axe.mjs";
 import { crawl, contextFor, navCrawlPages, signInRole, CRAWL_ROLES, SPEC_504_SIZES, SPEC_504_THEMES, spec504LoadCount, crawl504Want, E1_EXTRA, e1ExtraCoverageFailures, themeFailures, CRAWL_WIDTHS, expectedNavLoads, navCrawlPlan, ROADMAP_EXTRA_WIDTHS, roadmapCoverageFailures, SCHEDULE_PATH, SCHEDULE_ROLE_ACCESS, SCHEDULE_ROUTE_FILE, scheduleCoverageFailures, scheduleDenialFailures, scheduleNavFailures, scheduleRouteAtCommit, scheduleWidths } from "./crawl.mjs";
 import { runDeadClick130 } from "./dead-click.mjs";
-import { parsePageDeadlineMs, parseProgressEvery } from "./page-timing.mjs";
+import { crawlTimingEvidence, parsePageDeadlineMs, parseProgressEvery } from "./page-timing.mjs";
 import { parseStallThresholdMs, STALL_LOG_NAME, startStallSampler } from "./stall.mjs";
 import { createRunLog } from "./stream-log.mjs";
 import { DRILL_ROLE_ACCESS, drillItemList, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillLoadPlan, expectedDrillLoads, loadSeedCrawlTargets, PART_C_CHECK_4, partCFailures, seedChildEnv } from "./drill.mjs";
@@ -269,6 +269,7 @@ const onCrawlRow = (row) => {
     error: row.error ?? null,
     edgeDurationMs: row.edgeDurationMs ?? row.edgeDuration ?? null,
     attempts: row.attempts ?? null,
+    ...crawlTimingEvidence(row, Number(args["page-budget-ms"])),
   }, SECRETS) + "\n");
 };
 /** Visible, non-failing results (e.g. main HEAD red). Printed as WARN and kept in result.json. */
