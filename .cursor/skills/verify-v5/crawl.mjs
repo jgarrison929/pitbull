@@ -6,6 +6,7 @@ import { costItemPlanLinks, discoverDrillLinks, DRILL_ROLE_ACCESS, drillDiscover
 import { captureFailure, secretValues, startFailureRecorder } from "./evidence.mjs";
 import { bindNavTiming, crawlTimingEvidence, createNavTiming, DEFAULT_PAGE_DEADLINE_MS, formatCrawlLog, navTimingMiss, navTimingMissReason, readBrowserNavTiming, snapshotTiming, timingFields, watchdogMessage, withPageDeadline } from "./page-timing.mjs";
 import { formatFreezeReport, settleCheckRow } from "./stall.mjs";
+import { attachEdge, DEFAULT_EDGE_LOG_WAIT_MS, formatNetworkReport, formatNoRerun, isOverBudget, LONG_TASK_INIT_SCRIPT, readBrowserLongTasks, settleNetworkRow } from "./netpath.mjs";
 
 export const CRAWL_ROLES = ["executive", "pm", "superintendent", "foreman"];
 export const CRAWL_WIDTHS = [320, 390, 768, 1280];
@@ -711,6 +712,8 @@ export async function measurePage(page, base, p, sink, { width, role, shotDir, p
   if (Number.isFinite(budgetMs) && idleMs > budgetMs) {
     browserTiming = await phase("nav-timing", () => readBrowserNavTiming(page));
     clock.step = null;
+    Object.assign(browserTiming, await phase("long-tasks", () => readBrowserLongTasks(page)));
+    clock.step = null;
   }
   const dom = await page.evaluate(measureDom, {
     intendedW: width ?? page.viewportSize()?.width ?? 1280,
@@ -802,7 +805,7 @@ export function failedRow({ role, width, path: p, error, extra = {}, theme = nul
  */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, signInDeadlineMs = null, log = null, progressEvery = 1, stallSampler = null, stalls = null, stallEvidenceDir = null } = {}) {
+export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, signInDeadlineMs = null, log = null, progressEvery = 1, stallSampler = null, stalls = null, stallEvidenceDir = null, edgeLog = null } = {}) {
   // Sign-in stays on the page deadline unless a caller passes its own. The hang must-fail does that:
   // its page deadline is short, and sign-in still has to finish two network-idle waits. Omitted, both clocks are deadlineMs (30 s by default).
   const signInMs = signInDeadlineMs ?? deadlineMs;
@@ -819,7 +822,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
     rows.push(row);
     seen += 1;
     if (log && Array.isArray(row.attempts) && row.attempts.length === 2) {
-      for (const line of formatFreezeReport(row)) log.write(line);
+      for (const line of row.rerunKind === "network-path" ? formatNetworkReport(row) : formatFreezeReport(row)) log.write(line);
     } else {
       const judged = Number.isFinite(row.judgedLoadedMs) ? row.judgedLoadedMs : row.idleMs;
       const over = Number.isFinite(judged) && judged > budgetMs;
@@ -832,6 +835,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
     for (const [wi, width] of widths.entries()) {
       const height = heights?.[width] ?? null;
       let ctx = await browser.newContext(contextFor(width, height, theme));
+      await ctx.addInitScript(LONG_TASK_INIT_SCRIPT);
       // 5.0.4 theme pass: the server reads the theme cookie for first paint, so set it before any load.
       if (theme) await ctx.addCookies([{ name: THEME_COOKIE, value: theme, url: base }]);
       let page = await ctx.newPage();
@@ -856,6 +860,13 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         captureFailure(page, { dir: evidence.dir, kind, label: `${role}-w${width}-${label}`, reason, recorder: failureRecorder, mark, secrets, extra: { role, width, ...more } }).catch(() => null);
       const safeUrl = () => {
         try { return page.url(); } catch { return null; }
+      };
+      // Over-budget rows only: the Railway edge entry for this document request (null plus a reason when there is none).
+      const claimedEdge = new Set();
+      const edgeFields = async (row) => {
+        if (!isOverBudget(row, budgetMs)) return {};
+        const withEdge = await attachEdge(row, { budgetMs, edgeLogPath: edgeLog?.path ?? null, waitMs: edgeLog?.waitMs ?? DEFAULT_EDGE_LOG_WAIT_MS, claimed: claimedEdge });
+        return { edgeDurationMs: withEdge.edgeDurationMs ?? null, edgeArrivalMs: withEdge.edgeArrivalMs ?? null, edgeReason: withEdge.edgeReason ?? null };
       };
       const stalledRow = (href, step, extra = {}, limitMs = deadlineMs, watchdogElapsedMs = null) => {
         // A fired deadline reports its own monotonic elapsed, measured from when that
@@ -894,6 +905,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         );
         if (raced.watchdog) {
           const row = stalledRow(href, clock.step || "navigation", extra, deadlineMs, raced.elapsedMs);
+          Object.assign(row, await edgeFields(row));
           if (evidence) await Promise.race([capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, row.error, timingExtra(row)), sleep(1000)]);
           return row;
         }
@@ -913,6 +925,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
             slowestRequest: snap.slowestRequest,
             ...navTimingMiss(elapsedMs, budgetMs, navTimingMissReason({ step: clock.step, responseReceivedMs: snap.responseReceivedMs })),
           };
+          Object.assign(thrownTiming, await edgeFields({ path: href, ...thrownTiming }));
           if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message, timingExtra(thrownTiming));
           return failedRow({
             role, width, path: href, error: message,
@@ -926,6 +939,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         }
         const row = { ...raced.value, ...extra };
         if (theme) Object.assign(row, { theme, height: page.viewportSize()?.height ?? height });
+        Object.assign(row, await edgeFields(row));
         if (evidence) {
           const f = row.scheduleDenial
             ? scheduleDenialFailures(row)
@@ -942,6 +956,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         unbind?.();
         await Promise.race([ctx.close().catch(() => {}), sleep(2000)]);
         ctx = await browser.newContext(contextFor(width, height, theme));
+        await ctx.addInitScript(LONG_TASK_INIT_SCRIPT);
         if (theme) await ctx.addCookies([{ name: THEME_COOKIE, value: theme, url: base }]);
         page = await ctx.newPage();
         page.setDefaultTimeout(playwrightTimeout);
@@ -960,15 +975,22 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
       const judgeRow = (candidate) => candidate.scheduleDenial
         ? scheduleDenialFailures(candidate)
         : evaluateCrawlRow(candidate, { budgetMs, phoneChecks });
-      const consider = (candidate, rerun) => settleCheckRow(candidate, {
-        stalls: readStalls(),
-        budgetMs,
-        phoneChecks,
-        judge: judgeRow,
-        evidenceDir: stallEvidenceDir,
-        secrets,
-        rerun,
-      }).then((settled) => settled.row);
+      // A failing row gets at most one rerun: the freeze rule first (stall.mjs), else the network-path rule (netpath.mjs).
+      const consider = async (candidate, rerun) => {
+        const settled = await settleCheckRow(candidate, {
+          stalls: readStalls(),
+          budgetMs,
+          phoneChecks,
+          judge: judgeRow,
+          evidenceDir: stallEvidenceDir,
+          secrets,
+          rerun,
+        });
+        if (settled.reran || !isOverBudget(settled.row, budgetMs)) return settled.row;
+        const net = await settleNetworkRow(settled.row, { budgetMs, judge: judgeRow, rerun, evidenceDir: stallEvidenceDir, secrets });
+        if (!net.reran && net.decision && log) log.write(formatNoRerun(net.row, net.decision));
+        return net.row;
+      };
       const rerunLoad = async (href, extra, first) => {
         if (first.watchdog || first.loadFailed) {
           const back = await reopen();

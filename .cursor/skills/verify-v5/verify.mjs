@@ -9,6 +9,7 @@
 //        [--main-ci auto|on|off] [--max-green-age-hours 24] [--page-budget-ms 1500] [--self-check]
 //        [--rc SHA] [--rc-version 5.0.4] [--phone-checks] [--target staging|production]
 //        [--page-deadline-ms 30000] [--crawl-progress-every 1] [--stall-threshold-ms 250]
+//        [--edge-log FILE] [--edge-log-wait-ms 20000]
 // A non-localhost --url (including the staging default) is refused unless --target staging|production or
 // PV_VERIFY_TARGET names the target explicitly (target-guard.mjs).
 // Writes evidence to .cursor/skills/verify-v5/evidence/<timestamp>/ and exits 1 on any failed check.
@@ -52,6 +53,7 @@ import { crawl, contextFor, navCrawlPages, signInRole, CRAWL_ROLES, SPEC_504_SIZ
 import { runDeadClick130 } from "./dead-click.mjs";
 import { crawlTimingEvidence, parsePageDeadlineMs, parseProgressEvery } from "./page-timing.mjs";
 import { parseStallThresholdMs, STALL_LOG_NAME, startStallSampler } from "./stall.mjs";
+import { DEFAULT_EDGE_LOG_WAIT_MS, parseEdgeLogWaitMs } from "./netpath.mjs";
 import { createRunLog } from "./stream-log.mjs";
 import { DRILL_ROLE_ACCESS, drillItemList, drillCoverageFailures, drillDiscoveryFailures, drillItemCount, drillLoadPlan, expectedDrillLoads, loadSeedCrawlTargets, PART_C_CHECK_4, partCFailures, seedChildEnv } from "./drill.mjs";
 import { resolveDefaultCommit } from "./default-commit.mjs";
@@ -127,6 +129,10 @@ const { values: args } = parseArgs({
     "crawl-progress-every": { type: "string", default: "1" },
     // Gaps between 100 ms stall-sampler ticks longer than this are logged. Does not change the rerun bar (20 s).
     "stall-threshold-ms": { type: "string", default: "250" },
+    // Railway HTTP log entries (getLogs "http" output: JSON array, {http:[...]} or JSONL). Over-budget rows look their
+    // document request up here for edgeDurationMs / edgeArrivalMs. Re-read per row; keep appending to it during the run.
+    "edge-log": { type: "string" },
+    "edge-log-wait-ms": { type: "string", default: String(DEFAULT_EDGE_LOG_WAIT_MS) },
   },
 });
 
@@ -148,10 +154,12 @@ if (!["auto", "on", "off"].includes(args["main-ci"])) {
 let pageDeadlineMs;
 let crawlProgressEvery;
 let stallThresholdMs;
+let edgeLog = null;
 try {
   pageDeadlineMs = parsePageDeadlineMs(args["page-deadline-ms"]);
   crawlProgressEvery = parseProgressEvery(args["crawl-progress-every"]);
   stallThresholdMs = parseStallThresholdMs(args["stall-threshold-ms"]);
+  edgeLog = args["edge-log"] ? { path: path.resolve(args["edge-log"]), waitMs: parseEdgeLogWaitMs(args["edge-log-wait-ms"]) } : null;
 } catch (error) {
   console.error(error.message ?? error);
   process.exit(1);
@@ -269,6 +277,7 @@ const onCrawlRow = (row) => {
     error: row.error ?? null,
     edgeDurationMs: row.edgeDurationMs ?? row.edgeDuration ?? null,
     attempts: row.attempts ?? null,
+    rerunKind: row.rerunKind ?? null,
     ...crawlTimingEvidence(row, Number(args["page-budget-ms"])),
   }, SECRETS) + "\n");
 };
@@ -554,7 +563,7 @@ async function navCrawl(browser) {
   };
   await step("nav crawl: 4 roles × pages × 320/390/768/1280", async () => {
     const rows = [];
-    const crawlOpts = { deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir };
+    const crawlOpts = { deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir, edgeLog };
     for (const [i, pass] of plan.entries()) rows.push(...(await crawl(browser, base, { pages: pass.pages, widths: pass.widths, shotDir: crawlShots, drill: i === 0 ? drill : undefined, schedule, phoneChecks, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, ...crawlOpts })));
     const failures = rows.filter((r) => !r.scheduleDenial).flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks }));
     navRowsForBanned = rows;
@@ -658,9 +667,9 @@ async function navCrawl(browser) {
       const heights = Object.fromEntries(SPEC_504_SIZES.map((s) => [s.width, s.height]));
       const rows = [];
       for (const theme of SPEC_504_THEMES) {
-        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir })));
+        rows.push(...(await crawl(browser, base, { pages, widths: SPEC_504_SIZES.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir, edgeLog })));
         // 5.0.4-e check 1: the 04-210 cost item page, PM and executive, 320×568 and 390×844.
-        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir })));
+        rows.push(...(await crawl(browser, base, { pages: [E1_EXTRA.path], roles: E1_EXTRA.roles, widths: E1_EXTRA.sizes.map((s) => s.width), heights, theme, shotDir: path.join(shotDir, "crawl504"), phoneChecks: true, evidence: { dir: failureDir, budgetMs, secrets: SECRETS }, deadlineMs: pageDeadlineMs, log, progressEvery: crawlProgressEvery, onRow: onCrawlRow, stallSampler, stallEvidenceDir: outDir, edgeLog })));
       }
       const failures = [...themeFailures(rows), ...e1ExtraCoverageFailures(rows), ...rows.flatMap((r) => evaluateCrawlRow(r, { budgetMs, phoneChecks: true }).map((f) => `${r.theme}: ${f}`))];
       rcSignals.crawlFailures = [...(rcSignals.crawlFailures ?? []), ...failures];
