@@ -39,12 +39,17 @@ function proxySql(rawDatabaseUrl: string) {
   // idle_timeout: 0 — do not drop the pool between Verify crawls; reconnect
   // cost on Railway (even private) dwarfs the 404 lookup itself.
   if (!sql || sqlConnectionString !== connectionString) {
-    sql = postgres(connectionString, {
+    const next = postgres(connectionString, {
       max: PROXY_DB_POOL_MAX,
       idle_timeout: 0,
-      max_lifetime: 60 * 30,
+      max_lifetime: 0,
       connect_timeout: 10,
+      keep_alive: 15,
     });
+    const warming: Promise<unknown>[] = [];
+    for (let i = 0; i < PROXY_DB_POOL_MAX; i++) warming.push(next`select 1`);
+    void Promise.all(warming).catch(() => {});
+    sql = next;
     sqlConnectionString = connectionString;
   }
   return sql;
@@ -86,6 +91,13 @@ export async function proxy(request: NextRequest) {
 
   const parsed = parseJobDrillPath(path);
   if (!parsed) return NextResponse.next();
+
+  // Server-action POSTs are not navigations. The drill-down lookup would open
+  // a second pool connection (a multi-RTT handshake when that pool is cold)
+  // before the action can run, and the action checks the job itself.
+  if (request.method === "POST" && request.headers.has("next-action")) {
+    return NextResponse.next();
+  }
 
   const token = request.cookies.get(SESSION_COOKIE)?.value;
   if (!token) return NextResponse.next(); // requireUser will send them to /login

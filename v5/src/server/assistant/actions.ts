@@ -579,6 +579,9 @@ async function runCo(
     args.job,
     command,
   );
+  if (!r.ok && r.refusal.kind === "job_not_found" && args.job) {
+    return unknownJob(user, args.job);
+  }
   return {
     summary: describeCoResult(r),
     href: `/app/jobs/${args.job}#change-orders`,
@@ -1042,6 +1045,55 @@ export const actions: Record<ActionName, ActionDef> = {
     writes: true,
     roles: ["superintendent"],
     async run(user, { job, planId, date, crew, crewId }) {
+      // The approve button posts planId. Load and write in the approve
+      // statements themselves — a job WBS read here was an extra round trip.
+      if (planId) {
+        const result = await approveDailyReport(
+          user.companyId,
+          planId,
+          { userId: user.userId, role: user.role },
+          undefined,
+          job,
+        );
+        if (!result.ok && result.reason === "not-found") {
+          if (job && !(await resolveJob(user, job))) return unknownJob(user, job);
+          return {
+            summary: "There is no crew plan to approve.",
+            ...(job ? { href: `/app/jobs/${job}`, job } : {}),
+            refused: true,
+          };
+        }
+        if (!result.ok && result.reason === "wrong-status") {
+          return {
+            summary: `Nothing to approve yet — ${result.crew}'s plan for ${day(result.planDate)} is ${statusLabel(result.status)}. The foreman must report first.`,
+            href: `/app/jobs/${result.number}`,
+            job: result.number,
+          };
+        }
+        if (!result.ok) {
+          return {
+            summary: "Could not approve that report.",
+            ...(job ? { href: `/app/jobs/${job}`, job } : {}),
+          };
+        }
+        if (result.already) {
+          return {
+            summary: `${result.crew}'s report for ${day(result.planDate)} on ${result.shortName} is already approved — cost was not posted again.`,
+            href: `/app/jobs/${result.number}`,
+            job: result.number,
+          };
+        }
+        const installed = formatInstalledByUnit(result.postedQtyByUnit);
+        return {
+          summary:
+            `Approved ${result.crew}'s report for ${day(result.planDate)} on ${result.shortName}: ` +
+            `${result.postedMh} MH at ${usdCents(result.rateCents)}/MH / ${usdShort(result.postedCents)} actual cost` +
+            (installed ? `, ${installed}` : "") +
+            `. Entries dated ${day(result.planDate)}.`,
+          href: `/app/jobs/${result.number}`,
+          job: result.number,
+        };
+      }
       // Rail match set: reported only. Approved is never a choice that causes ask.
       // Cards pass planId and skip the status filter.
       const scopeArgs = { planId, job, date, crew, crewId };
@@ -1828,10 +1880,14 @@ export async function run(
       lineRef: args.lineRef ?? args.job,
     };
   }
-  // Lock loads the job itself. A full WBS read here would be a second round trip
-  // before that statement, and the action refuses an unknown job on its own.
+  // Lock, report approve (with a plan id), and change-order approve load the
+  // job in their own statements. A WBS read here would be another round trip.
+  const loadsItsOwnJob =
+    action === "progressClaim.lock" ||
+    action === "changeOrder.approve" ||
+    (action === "dailyPlan.approve" && Boolean(effectiveArgs.planId));
   const unknown =
-    action !== "progressClaim.lock" &&
+    !loadsItsOwnJob &&
     effectiveArgs.job &&
     !(await resolveJob(user, effectiveArgs.job));
   const result: ActionResult = unknown

@@ -12,7 +12,7 @@ import {
   progressClaims,
   users,
 } from "@/db/schema";
-import { categoryTotal, emptyCategories, type CostCategories } from "@/lib/budget";
+import { categoryTotal, type CostCategories } from "@/lib/budget";
 import {
   availableCommands,
   coLabel,
@@ -24,7 +24,6 @@ import {
   planRefusalField,
   resolveCoLines,
   sameCoLines,
-  type ApprovalPlan,
   type BudgetItem,
   type BudgetMove,
   type CoActor,
@@ -39,6 +38,7 @@ import {
   type ParsedCoLine,
   type PlanRefusal,
 } from "@/lib/change-order";
+import { approveChangeOrderFast } from "@/server/co-approve";
 import { getSeedClock } from "@/server/seed-clock";
 import { lastLockDate } from "@/server/data";
 
@@ -143,6 +143,9 @@ export async function changeOrderCommand(
   command: CoCommand,
   now = getSeedClock(),
 ): Promise<CoCommandResult> {
+  if (command.kind === "approve") {
+    return approveChangeOrderFast(companyId, actor, jobNumber, command, now);
+  }
   const seen: { job?: JobRow; co?: CoRow } = {};
   try {
     return await requireDb().transaction(async (tx) => {
@@ -230,37 +233,6 @@ export async function changeOrderCommand(
             move: null,
           });
           return { ...done(job, after, from, { reason: "", totalCents, lineCount: lines.length }), command: "price", move: null };
-        }
-        case "approve": {
-          if (command.expectRevision !== undefined && command.expectRevision !== co.revision)
-            throw new Refused({ kind: "stale_revision", saw: command.expectRevision, current: co.revision });
-          const { rows, lines } = await loadLines(tx, co.id);
-          const ctx = await loadBudgetItems(tx, job, lines, { lock: true });
-          const lockAt = await lastLockDate(companyId, job.id);
-          const r = planApproval(
-            {
-              ...ctx,
-              today: isoDay(now),
-              lockCutoffOn: isoDay(lockAt ?? now),
-              jobFinishOn: job.finishOn,
-            },
-            lines,
-          );
-          if (!r.ok) throw planRefused(r.refusal);
-          const before = await obImage(tx, job.id, r.plan.writes.map((w) => w.costItemId));
-          const created = await writeApproval(tx, companyId, job, co, rows, r.plan);
-          const totalCents = coTotalCents(lines);
-          const after = await commit(tx, from, co, "approved", "approve", actor, {
-            revision: co.revision,
-            reason: "",
-            totalCents,
-            move: r.plan.move,
-          });
-          await verifyApproval(tx, job.id, before, created, [
-            ...r.plan.writes.map((w) => w.costItemId),
-            ...created,
-          ]);
-          return { ...done(job, after, from, { reason: "", totalCents, lineCount: lines.length }), command: "approve", move: r.plan.move };
         }
         case "reject":
         case "void": {
@@ -439,13 +411,6 @@ const cbOf = (i: ItemRow): CostCategories => ({
   subCents: i.cbSubCents,
 });
 
-const obOf = (i: Pick<ItemRow, "obLaborCents" | "obMaterialCents" | "obEquipmentCents" | "obSubCents">): CostCategories => ({
-  laborCents: i.obLaborCents,
-  materialCents: i.obMaterialCents,
-  equipmentCents: i.obEquipmentCents,
-  subCents: i.obSubCents,
-});
-
 function budgetItem(i: ItemRow): BudgetItem {
   return {
     id: i.id,
@@ -525,139 +490,6 @@ function budgetContextFromRows(rows: readonly ItemRow[], lines: readonly CoLine[
   };
 }
 
-/** Writes the plan verbatim and links each new-item line to the leaf it created. Returns the new leaf ids. */
-async function writeApproval(
-  tx: Tx,
-  companyId: string,
-  job: JobRow,
-  co: CoRow,
-  lineRows: LineRow[],
-  plan: ApprovalPlan,
-) {
-  for (const w of plan.writes)
-    await tx
-      .update(costItems)
-      .set({
-        cbLaborCents: w.cbLaborCents,
-        cbMaterialCents: w.cbMaterialCents,
-        cbEquipmentCents: w.cbEquipmentCents,
-        cbSubCents: w.cbSubCents,
-        budgetQtyMilli: w.budgetQtyMilli,
-        plannedCents: w.plannedCents,
-      })
-      .where(and(eq(costItems.id, w.costItemId), eq(costItems.jobId, job.id)));
-  const created: string[] = [];
-  for (const leaf of plan.inserts) {
-    const { sort, ...cols } = leaf;
-    const id = randomUUID();
-    await tx.insert(costItems).values({
-      ...cols,
-      id,
-      companyId,
-      jobId: job.id,
-      isLeaf: true,
-      installedQtyMilli: 0,
-      claimedInstalledQtyMilli: 0,
-      actualCents: 0,
-      lockedActualCents: 0,
-      claimedPercentMilli: 0,
-      budgetMhPerUnitMilli: 0,
-      earnDerivation: `Added by ${coLabel(co.number)}; nothing claimed yet.`,
-    });
-    const line = lineRows.find((r) => r.sort === sort)!;
-    await tx
-      .update(changeOrderLines)
-      .set({ costItemId: id })
-      .where(eq(changeOrderLines.id, line.id));
-    created.push(id);
-  }
-  return created;
-}
-
-type ObImage = { items: Map<string, CostCategories>; total: CostCategories };
-
-/** Original Budget per touched item, and summed over the whole job. */
-async function obImage(tx: Tx, jobId: string, itemIds: string[]): Promise<ObImage> {
-  const rows = itemIds.length
-    ? await tx
-        .select({
-          id: costItems.id,
-          obLaborCents: costItems.obLaborCents,
-          obMaterialCents: costItems.obMaterialCents,
-          obEquipmentCents: costItems.obEquipmentCents,
-          obSubCents: costItems.obSubCents,
-        })
-        .from(costItems)
-        .where(and(eq(costItems.jobId, jobId), inArray(costItems.id, itemIds)))
-    : [];
-  const [t] = await tx
-    .select({
-      obLaborCents: sql<number>`coalesce(sum(${costItems.obLaborCents}), 0)`.mapWith(Number),
-      obMaterialCents: sql<number>`coalesce(sum(${costItems.obMaterialCents}), 0)`.mapWith(Number),
-      obEquipmentCents: sql<number>`coalesce(sum(${costItems.obEquipmentCents}), 0)`.mapWith(Number),
-      obSubCents: sql<number>`coalesce(sum(${costItems.obSubCents}), 0)`.mapWith(Number),
-    })
-    .from(costItems)
-    .where(eq(costItems.jobId, jobId));
-  return { items: new Map(rows.map((r) => [r.id, obOf(r)])), total: obOf(t) };
-}
-
-const sameCategories = (a: CostCategories, b: CostCategories) =>
-  a.laborCents === b.laborCents &&
-  a.materialCents === b.materialCents &&
-  a.equipmentCents === b.equipmentCents &&
-  a.subCents === b.subCents;
-
-/**
- * Post-write checks in the same transaction; a mismatch throws and rolls the whole approval back.
- *   Original Budget: every existing item's ob_* and the job's Σ ob_* are byte-identical; new leaves are all 0.
- *   Current Budget:  for each touched item and category, cb − ob = Σ lines of approved change orders on it.
- */
-async function verifyApproval(
-  tx: Tx,
-  jobId: string,
-  before: ObImage,
-  created: string[],
-  touched: string[],
-) {
-  const after = await obImage(tx, jobId, [...before.items.keys(), ...created]);
-  const problems: string[] = [];
-  for (const [id, ob] of before.items)
-    if (!sameCategories(ob, after.items.get(id) ?? emptyCategories()))
-      problems.push(`ob moved on ${id}`);
-  for (const id of created) {
-    const ob = after.items.get(id);
-    if (!ob || !sameCategories(ob, emptyCategories())) problems.push(`new leaf ${id} has ob ≠ 0`);
-  }
-  if (!sameCategories(before.total, after.total)) problems.push("job Σ ob moved");
-
-  const approvedSum = (col: typeof changeOrderLines.laborCents) =>
-    sql<number>`coalesce(sum(${col}) filter (where ${changeOrders.status} = 'approved'), 0)`.mapWith(Number);
-  const rows = await tx
-    .select({
-      id: costItems.id,
-      code: costItems.code,
-      dl: sql<number>`${costItems.cbLaborCents} - ${costItems.obLaborCents}`.mapWith(Number),
-      dm: sql<number>`${costItems.cbMaterialCents} - ${costItems.obMaterialCents}`.mapWith(Number),
-      de: sql<number>`${costItems.cbEquipmentCents} - ${costItems.obEquipmentCents}`.mapWith(Number),
-      ds: sql<number>`${costItems.cbSubCents} - ${costItems.obSubCents}`.mapWith(Number),
-      al: approvedSum(changeOrderLines.laborCents),
-      am: approvedSum(changeOrderLines.materialCents),
-      ae: approvedSum(changeOrderLines.equipmentCents),
-      as: approvedSum(changeOrderLines.subCents),
-    })
-    .from(costItems)
-    .leftJoin(changeOrderLines, eq(changeOrderLines.costItemId, costItems.id))
-    .leftJoin(changeOrders, eq(changeOrders.id, changeOrderLines.changeOrderId))
-    .where(inArray(costItems.id, touched))
-    .groupBy(costItems.id);
-  if (rows.length !== new Set(touched).size) problems.push("touched item missing");
-  for (const r of rows)
-    if (r.dl !== r.al || r.dm !== r.am || r.de !== r.ae || r.ds !== r.as)
-      problems.push(`${r.code}: cb − ob ≠ Σ approved lines`);
-  if (problems.length)
-    throw new Error(`change-order approve failed its post-write check: ${problems.join("; ")}`);
-}
 
 /** The only writer of change_orders.status/revision and of change_order_events. */
 async function commit(
