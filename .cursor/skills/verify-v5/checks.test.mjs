@@ -44,7 +44,7 @@ import {
   PAGE_BUDGET_MS,
 } from "./checks.mjs";
 import { TAB_CAP, runDeadClick130 } from "./dead-click.mjs";
-import { pageTimingClause, parsePageDeadlineMs, withPageDeadline, DEFAULT_PAGE_DEADLINE_MS } from "./page-timing.mjs";
+import { formatCrawlLog, pageTimingClause, parsePageDeadlineMs, withPageDeadline, DEFAULT_PAGE_DEADLINE_MS } from "./page-timing.mjs";
 import { createRunLog } from "./stream-log.mjs";
 import { evaluateJourney504, JOURNEYS504, superApproveDoneFailures } from "./journey504.mjs";
 import { sinceLockText } from "./e6.mjs";
@@ -3010,6 +3010,11 @@ console.log(`ok: checks.test.mjs (${results.length} cases)`);
   assert.match(split, /server\/response 79 ms, client\/harness 1422 ms after the response/);
   assert.match(split, /slowest pending wait: networkidle 12285 ms/);
   assert.match(split, /slowest pending request: GET http:\/\/127\.0\.0\.1\/api\/hold 12000 ms/);
+  assert.match(split, /edge: n\/a/, "an over-budget row with no edge source prints edge: n/a");
+  assert.match(evaluateCrawlRow({ ...budgetRow, edgeDurationMs: 40 }).find((x) => /budget/.test(x)), /edge: 40 ms/);
+  assert.match(formatCrawlLog(budgetRow, 1500), /over-budget .*edge: n\/a/);
+  assert.match(formatCrawlLog({ ...budgetRow, edgeDurationMs: 40 }, 1500), /edge: 40 ms/);
+  assert.doesNotMatch(formatCrawlLog({ ...budgetRow, idleMs: 1500, judgedLoadedMs: 1500 }, 1500), /edge:/);
   mustPass("1500 ms still passes when the document was 79 ms", evaluateCrawlRow({ ...budgetRow, idleMs: 1500, judgedLoadedMs: 1500 }));
   mustFail("page at 1501 ms with no timing fields keeps the budget", evaluateCrawlRow({ ...good, idleMs: 1501 }));
   assert.equal(pageTimingClause({ ...good, idleMs: 1501 }), "", "no timing fields, no diagnostic clause");

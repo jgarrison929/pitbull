@@ -5,6 +5,7 @@ import { BODY_FONT_SELECTOR, classifyClip, COST_CATEGORY_FILTERS, COST_CATEGORY_
 import { costItemPlanLinks, discoverDrillLinks, DRILL_ROLE_ACCESS, drillDiscoveryFailures, drillPath, partCItemFor } from "./drill.mjs";
 import { captureFailure, secretValues, startFailureRecorder } from "./evidence.mjs";
 import { bindNavTiming, createNavTiming, DEFAULT_PAGE_DEADLINE_MS, formatCrawlLog, snapshotTiming, timingFields, watchdogMessage, withPageDeadline } from "./page-timing.mjs";
+import { formatFreezeReport, settleCheckRow } from "./stall.mjs";
 
 export const CRAWL_ROLES = ["executive", "pm", "superintendent", "foreman"];
 export const CRAWL_WIDTHS = [320, 390, 768, 1280];
@@ -794,7 +795,7 @@ export function failedRow({ role, width, path: p, error, extra = {}, theme = nul
  */
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, signInDeadlineMs = null, log = null, progressEvery = 1 } = {}) {
+export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths = CRAWL_WIDTHS, heights = null, theme = null, shotDir, onRow, drill, schedule, evidence, phoneChecks = false, deadlineMs = DEFAULT_PAGE_DEADLINE_MS, signInDeadlineMs = null, log = null, progressEvery = 1, stallSampler = null, stalls = null, stallEvidenceDir = null } = {}) {
   // Sign-in stays on the page deadline unless a caller passes its own. The hang must-fail does that:
   // its page deadline is short, and sign-in still has to finish two network-idle waits. Omitted, both clocks are deadlineMs (30 s by default).
   const signInMs = signInDeadlineMs ?? deadlineMs;
@@ -802,14 +803,22 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
   const rows = [];
   const secrets = evidence ? (evidence.secrets ?? secretValues()) : [];
   const budgetMs = evidence?.budgetMs ?? PAGE_BUDGET_MS;
+  const readStalls = () => {
+    stallSampler?.tick();
+    return stallSampler ? stallSampler.stalls : (stalls ?? []);
+  };
   let seen = 0;
   const emit = (row) => {
     rows.push(row);
     seen += 1;
-    const judged = Number.isFinite(row.judgedLoadedMs) ? row.judgedLoadedMs : row.idleMs;
-    const over = Number.isFinite(judged) && judged > budgetMs;
-    const stalled = Boolean(row.watchdog) || /watchdog/.test(String(row.error ?? ""));
-    if (log && (seen % progressEvery === 0 || seen === 1 || over || stalled)) log.write(formatCrawlLog(row, budgetMs));
+    if (log && Array.isArray(row.attempts) && row.attempts.length === 2) {
+      for (const line of formatFreezeReport(row)) log.write(line);
+    } else {
+      const judged = Number.isFinite(row.judgedLoadedMs) ? row.judgedLoadedMs : row.idleMs;
+      const over = Number.isFinite(judged) && judged > budgetMs;
+      const stalled = Boolean(row.watchdog) || /watchdog/.test(String(row.error ?? ""));
+      if (log && (seen % progressEvery === 0 || seen === 1 || over || stalled)) log.write(formatCrawlLog(row, budgetMs));
+    }
     onRow?.(row);
   };
   for (const [ri, role] of roles.entries()) {
@@ -859,7 +868,7 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         });
       };
       /** measurePage + evidence: a failing or throwing load is captured before the page moves on. A watchdog is a named FAIL and marks the page wedged. */
-      const load = async (href, extra = {}) => {
+      const loadOnce = async (href, extra = {}) => {
         mark = failureRecorder?.mark() ?? 0;
         clock.navStartedAt = Date.now();
         clock.responseAt = null;
@@ -877,9 +886,26 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         }
         if (raced.error) {
           // S1: one load that throws is one FAIL row (with its error); the crawl goes on to the next load.
+          // The window is attached so a goto timeout can overlap a logged freeze.
+          const elapsedMs = Math.max(0, Date.now() - (clock.navStartedAt ?? Date.now()));
+          const snap = snapshotTiming(clock);
           const message = `load threw: ${String(raced.error?.message ?? raced.error).split("\n")[0]}`;
-          if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message);
-          return failedRow({ role, width, path: href, error: message, extra, theme, height: page.viewportSize()?.height ?? height });
+          if (evidence) await capture(extra.drill ? "drill" : extra.partC ? `partc-${extra.partC}` : "crawl", href, message, timingExtra({ navStartedAt: clock.navStartedAt ? new Date(clock.navStartedAt).toISOString() : null, responseReceivedMs: snap.responseReceivedMs, judgedLoadedMs: elapsedMs, pendingWait: snap.pendingWait, slowestPending: snap.slowestPending, slowestRequest: snap.slowestRequest }));
+          return failedRow({
+            role, width, path: href, error: message,
+            extra: {
+              ...extra,
+              gotoTimeout: /timeout/i.test(message),
+              navStartedAt: clock.navStartedAt ? new Date(clock.navStartedAt).toISOString() : null,
+              responseReceivedMs: snap.responseReceivedMs,
+              judgedLoadedMs: elapsedMs,
+              idleMs: elapsedMs,
+              pendingWait: snap.pendingWait,
+              slowestPending: snap.slowestPending,
+              slowestRequest: snap.slowestRequest,
+            },
+            theme, height: page.viewportSize()?.height ?? height,
+          });
         }
         const row = { ...raced.value, ...extra };
         if (theme) Object.assign(row, { theme, height: page.viewportSize()?.height ?? height });
@@ -914,6 +940,36 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
         const signed = await withPageDeadline(() => signInRole(page, base, role, signInMs + 5000), signInMs);
         return !(signed.watchdog || signed.error);
       };
+      const judgeRow = (candidate) => candidate.scheduleDenial
+        ? scheduleDenialFailures(candidate)
+        : evaluateCrawlRow(candidate, { budgetMs, phoneChecks });
+      const consider = (candidate, rerun) => settleCheckRow(candidate, {
+        stalls: readStalls(),
+        budgetMs,
+        phoneChecks,
+        judge: judgeRow,
+        evidenceDir: stallEvidenceDir,
+        secrets,
+        rerun,
+      }).then((settled) => settled.row);
+      const rerunLoad = async (href, extra, first) => {
+        if (first.watchdog || first.loadFailed) {
+          const back = await reopen();
+          if (!back) {
+            return failedRow({
+              role, width, path: href,
+              error: "load threw: rerun after watchdog could not sign in again",
+              extra: { ...extra, watchdog: true },
+              theme, height,
+            });
+          }
+        }
+        return loadOnce(href, extra);
+      };
+      const load = async (href, extra = {}) => {
+        const first = await loadOnce(href, extra);
+        return consider(first, () => rerunLoad(href, extra, first));
+      };
       try {
         clock.navStartedAt = Date.now();
         clock.step = "sign-in";
@@ -926,51 +982,73 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
             ? sample.error
             : `sign-in as ${role} threw: ${String(signed.error?.message ?? signed.error).split("\n")[0]}`;
           if (evidence) await Promise.race([capture("crawl", "/login", message, sample ? timingExtra(sample) : {}), sleep(1000)]);
+          const signInExtra = sample
+            ? { watchdog: true, navStartedAt: sample.navStartedAt, responseReceivedMs: sample.responseReceivedMs, judgedLoadedMs: sample.judgedLoadedMs, idleMs: sample.idleMs, pendingWait: sample.pendingWait, slowestPending: sample.slowestPending, slowestRequest: sample.slowestRequest }
+            : {};
           for (const p of pages) {
-            emit(failedRow({
-              role, width, path: p, error: message, theme, height,
-              extra: sample ? { watchdog: true, navStartedAt: sample.navStartedAt, responseReceivedMs: sample.responseReceivedMs, judgedLoadedMs: sample.judgedLoadedMs, idleMs: sample.idleMs, pendingWait: sample.pendingWait, slowestPending: sample.slowestPending, slowestRequest: sample.slowestRequest } : {},
-            }));
+            const first = failedRow({ role, width, path: p, error: message, theme, height, extra: signInExtra });
+            emit(await consider(first, () => rerunLoad(p, {}, first)));
           }
           continue;
         }
         const found = new Set();
         const planCards = {};
         let wedged = false;
+        const stretchWindow = (row) => {
+          // Keep judged-loaded / idleMs on the navigation. The overlap window runs through this later step.
+          row.windowEndAt = new Date().toISOString();
+        };
+        const noteDiscovery = async (row, job) => {
+          clock.step = "discover-drill-links";
+          clock.stepStartedAt = Date.now();
+          const discovered = await withPageDeadline(() => discoverDrillLinks(page), deadlineMs);
+          if (discovered.watchdog || discovered.error) {
+            const message = discovered.watchdog
+              ? stalledRow(row.path, "discover-drill-links").error
+              : `load threw: ${String(discovered.error?.message ?? discovered.error).split("\n")[0]}`;
+            row.watchdog = discovered.watchdog || row.watchdog;
+            row.error = message;
+            stretchWindow(row);
+            if (evidence) await Promise.race([capture("drill-discovery", row.path, message, timingExtra(row)), sleep(1000)]);
+            return false;
+          }
+          const d = discovered.value;
+          const record = { role, width, job, containers: d.containers, hrefs: d.hrefs, estimateStatus: d.estimateStatus, planCardHrefs: d.planCardHrefs };
+          drill.records.push(record);
+          if (evidence) {
+            const f = drillDiscoveryFailures([record], { [job]: drill.seedItems[job] }, { roles: [role], widths: [width], access: drill.access ?? DRILL_ROLE_ACCESS });
+            if (f.length) await capture("drill-discovery", row.path, f.join("; "));
+          }
+          for (const h of d.hrefs) found.add(h);
+          planCards[job] = d.planCardHrefs;
+          return true;
+        };
         for (let pi = 0; pi < pages.length; pi++) {
           const p = pages[pi];
-          const row = await load(p);
-          const job = drill && !row.loadFailed && !row.watchdog && p.match(/^\/app\/jobs\/([^/]+)$/)?.[1];
-          if (job && drill.seedItems[job]) {
-            clock.step = "discover-drill-links";
-            clock.stepStartedAt = Date.now();
-            const discovered = await withPageDeadline(() => discoverDrillLinks(page), deadlineMs);
-            if (discovered.watchdog || discovered.error) {
-              const message = discovered.watchdog
-                ? stalledRow(p, "discover-drill-links").error
-                : `load threw: ${String(discovered.error?.message ?? discovered.error).split("\n")[0]}`;
-              row.watchdog = discovered.watchdog || row.watchdog;
-              row.error = message;
-              if (evidence) await Promise.race([capture("drill-discovery", p, message, timingExtra(row)), sleep(1000)]);
-            } else {
-              const d = discovered.value;
-              const record = { role, width, job, containers: d.containers, hrefs: d.hrefs, estimateStatus: d.estimateStatus, planCardHrefs: d.planCardHrefs };
-              drill.records.push(record);
-              if (evidence) {
-                const f = drillDiscoveryFailures([record], { [job]: drill.seedItems[job] }, { roles: [role], widths: [width], access: drill.access ?? DRILL_ROLE_ACCESS });
-                if (f.length) await capture("drill-discovery", p, f.join("; "));
-              }
-              for (const h of d.hrefs) found.add(h);
-              planCards[job] = d.planCardHrefs;
-            }
+          // Discovery runs before the freeze rerun, so a watchdog in that step still overlaps the row window.
+          let row = await loadOnce(p);
+          const jobNumber = drill && p.match(/^\/app\/jobs\/([^/]+)$/)?.[1];
+          const job = jobNumber && !row.loadFailed && !row.watchdog ? jobNumber : null;
+          let discoveredOk = false;
+          if (job && drill.seedItems[job]) discoveredOk = await noteDiscovery(row, job);
+          row = await consider(row, () => rerunLoad(p, {}, row));
+          if (row.attempts && !discoveredOk && jobNumber && drill.seedItems[jobNumber] && !row.loadFailed && !row.watchdog) {
+            await noteDiscovery(row, jobNumber);
           }
           emit(row);
           if (row.watchdog) {
             wedged = true;
             const back = await reopen();
             if (!back) {
-              const message = stalledRow("/login", "sign-in", {}, signInMs).error;
-              for (let n = pi + 1; n < pages.length; n++) emit(failedRow({ role, width, path: pages[n], error: message, extra: { watchdog: true }, theme, height }));
+              const sample = stalledRow("/login", "sign-in", {}, signInMs);
+              for (let n = pi + 1; n < pages.length; n++) {
+                const href = pages[n];
+                const first = failedRow({
+                  role, width, path: href, error: sample.error, theme, height,
+                  extra: { watchdog: true, navStartedAt: sample.navStartedAt, responseReceivedMs: sample.responseReceivedMs, judgedLoadedMs: sample.judgedLoadedMs, idleMs: sample.idleMs, pendingWait: sample.pendingWait, slowestPending: sample.slowestPending, slowestRequest: sample.slowestRequest },
+                });
+                emit(await consider(first, () => rerunLoad(href, {}, first)));
+              }
               break;
             }
             wedged = false;
@@ -1002,7 +1080,8 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
           let planLinks = [];
           if (want && found.has(want)) {
             partCRecord.costItemPath = want;
-            const row = await load(want, { partC: "cost-item", job });
+            const partCExtra = { partC: "cost-item", job };
+            let row = await loadOnce(want, partCExtra);
             clock.step = "cost-item-plan-links";
             clock.stepStartedAt = Date.now();
             const linked = await withPageDeadline(() => costItemPlanLinks(page), deadlineMs);
@@ -1012,7 +1091,13 @@ export async function crawl(browser, base, { pages, roles = CRAWL_ROLES, widths 
                 : `load threw: ${String(linked.error?.message ?? linked.error).split("\n")[0]}`;
               row.watchdog = linked.watchdog || row.watchdog;
               row.error = row.error ?? message;
+              stretchWindow(row);
             } else planLinks = linked.value ?? [];
+            row = await consider(row, () => rerunLoad(want, partCExtra, row));
+            if (row.attempts && !planLinks.length && !row.loadFailed && !row.watchdog) {
+              const again = await withPageDeadline(() => costItemPlanLinks(page), deadlineMs);
+              if (!again.watchdog && !again.error) planLinks = again.value ?? [];
+            }
             emit(row);
           }
           const planHref = planLinks[0] ?? planCards[job]?.[0] ?? null;

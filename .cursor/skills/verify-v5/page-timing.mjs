@@ -148,6 +148,19 @@ function ms(n) {
 }
 
 /**
+ * Edge/server duration printed next to an over-budget row. An injected source may set
+ * `edgeDurationMs` (or `edgeDuration`). Missing or not a finite number is `edge: n/a`.
+ * The response-received vs client/harness split is unchanged.
+ */
+export function edgeDurationClause(row) {
+  const raw = row?.edgeDurationMs ?? row?.edgeDuration;
+  if (raw == null || raw === "") return "edge: n/a";
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n) || n < 0) return "edge: n/a";
+  return `edge: ${Math.round(n)} ms`;
+}
+
+/**
  * Diagnostic clause. Empty when the row has no timing fields, so older rows keep their wording.
  * Over-budget and watchdog rows that carry the fields name server time, client/harness time, and
  * the slowest wait or request. The clause does not decide pass or fail.
@@ -177,15 +190,17 @@ export function formatCrawlLog(row, budgetMs) {
   const judged = Number.isFinite(row.judgedLoadedMs) ? row.judgedLoadedMs : row.idleMs;
   const over = Number.isFinite(judged) && Number.isFinite(budgetMs) && judged > budgetMs;
   const watchdog = Boolean(row.watchdog) || /watchdog/.test(row.error ?? "");
+  const edge = over ? `; ${edgeDurationClause(row)}` : "";
   if (row.responseReceivedMs === undefined && !Number.isFinite(row.judgedLoadedMs) && !watchdog) {
-    return `crawl ${where}${row.error ? ` ${row.error}` : ""}`;
+    const base = `crawl ${where}${row.error ? ` ${row.error}` : ""}`;
+    return over ? `${base}${edge}` : base;
   }
   const showSplit = over || watchdog;
   const clause = showSplit
     ? pageTimingClause({ ...row, judgedLoadedMs: Number.isFinite(judged) ? judged : row.judgedLoadedMs })
     : `response-received ${row.responseReceivedMs == null ? "none" : ms(row.responseReceivedMs)}, judged-loaded ${ms(judged)}`;
   const tag = watchdog ? "watchdog " : over ? "over-budget " : "";
-  return `crawl ${tag}${where} ${clause}`.replace(/[ \t]+/g, " ").trim();
+  return `crawl ${tag}${where} ${clause}${edge}`.replace(/[ \t]+/g, " ").trim();
 }
 
 export function watchdogMessage({ role, width, url, elapsedMs, step, pageUrl, deadlineMs, snap }) {

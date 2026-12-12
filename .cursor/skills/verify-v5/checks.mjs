@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { pageTimingClause } from "./page-timing.mjs";
+import { edgeDurationClause, pageTimingClause } from "./page-timing.mjs";
 
 /** Trust-bar banned words, matched case-insensitively against visible text (innerText). */
 export const BANNED_VISIBLE = [
@@ -633,9 +633,10 @@ export function evaluateCrawlRow(row, { budgetMs = PAGE_BUDGET_MS, phoneChecks =
   for (const h of bannedHits(row.text)) f.push(`${where}: banned "${h.match}" (${h.id})`);
   if (!(row.overflowPx <= 0)) f.push(`${where}: horizontal overflow ${row.overflowPx}px`);
   // The budget is judged-loaded time (idleMs, goto → network idle). The timing clause is diagnostic.
+  // Over-budget rows also name the edge/server duration (`edge: n/a` when no source supplied one).
   if (!(row.idleMs <= budgetMs)) {
     const clause = pageTimingClause(row);
-    f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget${clause ? `; ${clause}` : ""}`);
+    f.push(`${where}: ${row.idleMs} ms > ${budgetMs} ms budget${clause ? `; ${clause}` : ""}; ${edgeDurationClause(row)}`);
   }
   f.push(...foremanCategoryCpiWords(row));
   for (const h of row.emptyHits ?? []) {
