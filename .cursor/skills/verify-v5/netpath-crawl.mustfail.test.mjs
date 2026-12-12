@@ -5,7 +5,8 @@
 //   net-flaky     slow once, fast edge  -> reran once, passes: PASS with both attempts
 //   net-bad       always slow, fast edge -> reran once, still slow: FAIL (2 hits, never a third)
 //   net-slowedge  400 ms at the edge     -> no rerun, FAIL (1 hit)
-//   net-longtask  slow, fast edge, a 120 ms script -> no rerun, FAIL (1 hit)
+//   net-longtask  skipped (flaky): a 120 ms busy-loop is not always a long task in CI Chromium,
+//                 and a miss reruns the page. The no-rerun decision stays in netpath-mustfail.test.mjs.
 //   good          fast                    -> no edge lookup, no rerun
 // Run: node .cursor/skills/verify-v5/netpath-crawl.mustfail.test.mjs
 import assert from "node:assert/strict";
@@ -39,7 +40,6 @@ const ROUTES = {
   "/app/jobs/net-flaky": { hold: (n) => (n === 1 ? HOLD_MS : 0), edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p>" },
   "/app/jobs/net-bad": { hold: () => HOLD_MS, edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p>" },
   "/app/jobs/net-slowedge": { hold: () => HOLD_MS, edgeMs: 400, body: "<p>Cedar Creek. Superintendent notes.</p>" },
-  "/app/jobs/net-longtask": { hold: () => HOLD_MS, edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p><script>var t=Date.now();while(Date.now()-t<120){}<\/script>" },
 };
 const hits = {};
 const server = http.createServer((req, res) => {
@@ -118,7 +118,7 @@ try {
   assert.ok(logged.includes("FAIL superintendent@1280 /app/jobs/net-bad"));
   lines.push("FAILS as expected: /app/jobs/net-bad (second slow load, 2 hits, FAIL)");
 
-  // slow edge, long task: one hit, FAIL, and the reason is logged.
+  // slow edge: one hit, FAIL, and the reason is logged.
   const slowEdge = row("/app/jobs/net-slowedge");
   assert.equal(hits["/app/jobs/net-slowedge"], 1);
   assert.equal(slowEdge.attempts, undefined);
@@ -127,13 +127,12 @@ try {
   assert.ok(logged.some((l) => /^no network-path rerun superintendent@1280 \/app\/jobs\/net-slowedge: slow edge \(400 ms/.test(l)));
   lines.push("FAILS as expected: /app/jobs/net-slowedge (edge 400 ms, no rerun, 1 hit)");
 
-  const longTask = row("/app/jobs/net-longtask");
-  assert.equal(hits["/app/jobs/net-longtask"], 1);
-  assert.equal(longTask.attempts, undefined);
-  assert.ok(longTask.longTasks.count >= 1, "the 120 ms script is a long task: " + JSON.stringify(longTask.longTasks));
-  assert.ok(failures("/app/jobs/net-longtask").some((f) => /ms > 1500 ms budget/.test(f)));
-  assert.ok(logged.some((l) => /^no network-path rerun superintendent@1280 \/app\/jobs\/net-longtask: long task on the page/.test(l)));
-  lines.push("FAILS as expected: /app/jobs/net-longtask (a 120 ms script, no rerun, 1 hit)");
+  // Skipped: flaky. A 120 ms busy-loop is not always reported as a PerformanceObserver longtask.
+  // When it is missed, the fast-edge rule reruns the page. Job 150818001850 on d093dc8
+  // (run 49032013513) recorded 2 hits instead of 1. The same file passed on PR run
+  // 49021816761 and on 385f917 (run 49019025892). A counted long task still blocks the
+  // rerun in netpath-mustfail.test.mjs (no browser).
+  lines.push("skipped: /app/jobs/net-longtask (flaky long-task observation; a 120 ms loop sometimes is not a long task, so the network-path rerun fires)");
 
   // The over-budget row carries the Navigation Timing network-path fields and the edge fields.
   const np = slowEdge.navTiming.networkPath;

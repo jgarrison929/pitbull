@@ -172,7 +172,8 @@ jobs:
     # (the 30s default stays). The same file list still measured 15m11s locally, and with
     # this job's image setup that lands just past 16 minutes, so the cap is 17.
     # stall-mustfail.test.mjs, nav-timing-mustfail.test.mjs and netpath-mustfail.test.mjs are in-process (no browser) and stay on this job.
-    # netpath-crawl.mustfail.test.mjs adds ~10 s of Chromium (5 loads, 2 of them held 1.4 s).
+    # netpath-crawl.mustfail.test.mjs adds ~10 s of Chromium (4 loads, 2 of them held 1.4 s).
+    # The 120 ms long-task page is skipped: CI Chromium does not always report it, which reruns the load.
     timeout-minutes: 17
     container:
       # Same tag+digest as .cursor/skills/verify-v5/Dockerfile (matches lockfile @playwright/test 1.64.1).
