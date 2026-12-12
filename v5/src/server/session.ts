@@ -19,6 +19,46 @@ export type Role = (typeof users.$inferSelect)["role"];
 const hash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
 
+/**
+ * The action and the re-render it triggers both call getCurrentUser. React's
+ * per-request cache does not cover that second render, so the lookup was a
+ * second round trip on every lock. Same token within a few seconds is the
+ * same sandbox user. Sign-out and role switch drop the entry.
+ */
+const sessionCache = new Map<string, { user: CurrentUser; at: number }>();
+const SESSION_CACHE_MS = 5_000;
+/** One entry per signed-in browser. Expired rows are dropped on write; the cap evicts the oldest. */
+const SESSION_CACHE_MAX = 256;
+
+function rememberSession(key: string, user: CurrentUser, at: number) {
+  for (const [cachedKey, entry] of sessionCache) {
+    if (at - entry.at >= SESSION_CACHE_MS) sessionCache.delete(cachedKey);
+  }
+  if (!sessionCache.has(key) && sessionCache.size >= SESSION_CACHE_MAX) {
+    let oldestKey: string | undefined;
+    let oldestAt = Infinity;
+    for (const [cachedKey, entry] of sessionCache) {
+      if (entry.at < oldestAt) {
+        oldestAt = entry.at;
+        oldestKey = cachedKey;
+      }
+    }
+    if (oldestKey) sessionCache.delete(oldestKey);
+  }
+  sessionCache.set(key, { user, at });
+}
+
+export function dropSessionCache(tokenOrHash: string) {
+  sessionCache.delete(tokenOrHash);
+  sessionCache.delete(hash(tokenOrHash));
+}
+
+/** Reset demo changes seededAt on the same session token. Drop the cached user so the next render reads it. */
+export async function invalidateSessionCache() {
+  const token = (await cookies()).get(SESSION_COOKIE)?.value;
+  if (token) dropSessionCache(token);
+}
+
 export type CurrentUser = {
   userId: string;
   companyId: string;
@@ -38,6 +78,12 @@ export const getCurrentUser = cache(
     await connection();
     const token = (await cookies()).get(SESSION_COOKIE)?.value;
     if (!token) return null;
+    const key = hash(token);
+    const cached = sessionCache.get(key);
+    if (cached) {
+      if (Date.now() - cached.at < SESSION_CACHE_MS) return cached.user;
+      sessionCache.delete(key);
+    }
     const db = requireDb();
     const [row] = await db
       .select({
@@ -57,7 +103,12 @@ export const getCurrentUser = cache(
         and(eq(sessions.id, hash(token)), gt(sessions.expiresAt, sql`now()`)),
       )
       .limit(1);
-    return row ?? null;
+    if (!row) {
+      sessionCache.delete(key);
+      return null;
+    }
+    rememberSession(key, row, Date.now());
+    return row;
   },
 );
 
@@ -76,8 +127,10 @@ export async function startSession(
   const db = requireDb();
   const jar = await cookies();
   const previous = jar.get(SESSION_COOKIE)?.value;
-  if (previous)
+  if (previous) {
+    dropSessionCache(previous);
     await db.delete(sessions).where(eq(sessions.id, hash(previous)));
+  }
   const token = randomBytes(32).toString("base64url");
   const expiresAt = new Date(now.getTime() + SANDBOX_TTL_MS);
   await db.insert(sessions).values({
@@ -98,10 +151,12 @@ export async function startSession(
 export async function endSession() {
   const jar = await cookies();
   const token = jar.get(SESSION_COOKIE)?.value;
-  if (token)
+  if (token) {
+    dropSessionCache(token);
     await requireDb()
       .delete(sessions)
       .where(eq(sessions.id, hash(token)));
+  }
   jar.delete(SESSION_COOKIE);
 }
 

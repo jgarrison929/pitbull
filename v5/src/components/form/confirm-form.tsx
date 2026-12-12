@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  startTransition,
   useRef,
   useState,
   useSyncExternalStore,
@@ -23,10 +24,31 @@ function useConfirmHandlerReady() {
   );
 }
 
+/** redirect() and notFound() reject the action with a digest Next's boundaries handle. */
+function isNextControlFlow(err: unknown): boolean {
+  if (typeof err !== "object" || err === null || !("digest" in err)) return false;
+  const digest = (err as { digest?: unknown }).digest;
+  return (
+    typeof digest === "string" &&
+    (digest.startsWith("NEXT_REDIRECT") ||
+      digest.startsWith("NEXT_HTTP_ERROR_FALLBACK") ||
+      digest.startsWith("NEXT_NOT_FOUND"))
+  );
+}
+
+function actionErrorMessage(err: unknown): string {
+  if (isNextControlFlow(err)) return "That did not save. Nothing was changed.";
+  if (err instanceof Error && err.message.trim() && !err.message.includes("\n")) {
+    return err.message;
+  }
+  return "That did not save. Nothing was changed.";
+}
+
 /**
  * A form that opens ConfirmDialog instead of posting on the first submit.
  * Enter in a field and the trigger button both open the dialog. Cancel and
- * Esc leave the form unsent. Confirm posts the same action with the same fields.
+ * Esc leave the form unsent. Confirm runs the action and keeps the dialog
+ * pending until that promise settles, then closes it.
  */
 export function ConfirmForm({
   action,
@@ -65,32 +87,78 @@ export function ConfirmForm({
 }) {
   const formRef = useRef<HTMLFormElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const armed = useRef(false);
-  const posting = useRef(false);
+  const pendingRef = useRef(false);
   const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // Thrown on the next render so RedirectBoundary / the not-found boundary
+  // receive it. Rethrowing inside the action's .then() is an unhandled
+  // rejection, and swallowing it leaves the dialog open on the new page.
+  const [controlFlow, setControlFlow] = useState<unknown>(null);
+  if (controlFlow) throw controlFlow;
 
   function closeAndRestore() {
     setOpen(false);
+    setError(null);
     const trigger = triggerRef.current;
     if (!trigger) return;
     // After the dialog unmounts, put focus back on the control that opened it.
     setTimeout(() => trigger.focus(), 0);
   }
 
+  function confirm() {
+    const form = formRef.current;
+    if (!form || pendingRef.current) return;
+    if (!form.checkValidity()) {
+      form.reportValidity();
+      return;
+    }
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    const formData = new FormData(form);
+    // The action runs inside a transition so Next can attach the refreshed
+    // route to the same response. The dialog stays up until that promise
+    // settles — closing earlier lets a reload read the pre-commit page.
+    return new Promise<void>((resolve) => {
+      startTransition(() => {
+        void Promise.resolve(action(formData)).then(
+          () => {
+            pendingRef.current = false;
+            setPending(false);
+            closeAndRestore();
+            resolve();
+          },
+          (err: unknown) => {
+            pendingRef.current = false;
+            setPending(false);
+            if (isNextControlFlow(err)) {
+              setOpen(false);
+              setControlFlow(err);
+              resolve();
+              return;
+            }
+            setError(actionErrorMessage(err));
+            resolve();
+          },
+        );
+      });
+    });
+  }
+
   return (
     <>
       <form
         ref={formRef}
-        action={action}
         className={className}
         data-testid={testId}
         onSubmit={(event) => {
-          if (armed.current) {
-            armed.current = false;
+          event.preventDefault();
+          if (!event.currentTarget.checkValidity()) {
+            event.currentTarget.reportValidity();
             return;
           }
-          event.preventDefault();
-          posting.current = false;
+          setError(null);
           setOpen(true);
         }}
       >
@@ -99,6 +167,7 @@ export function ConfirmForm({
           triggerRef={triggerRef}
           label={triggerLabel}
           pendingLabel={pendingLabel}
+          busy={pending}
           className={triggerClassName}
           testId={triggerTestId}
           ariaLabel={triggerAriaLabel}
@@ -109,6 +178,7 @@ export function ConfirmForm({
       <ConfirmDialog
         open={open}
         onOpenChange={(next) => {
+          if (pendingRef.current) return;
           if (next) setOpen(true);
           else closeAndRestore();
         }}
@@ -116,20 +186,9 @@ export function ConfirmForm({
         description={description}
         confirmLabel={confirmLabel}
         destructive={destructive}
-        onConfirm={() => {
-          const form = formRef.current;
-          if (!form || posting.current) return;
-          if (!form.checkValidity()) {
-            form.reportValidity();
-            return;
-          }
-          posting.current = true;
-          armed.current = true;
-          // Pass the in-form submit button. A submitter outside the form
-          // makes FormData throw, and the dialog button is portaled out.
-          form.requestSubmit(triggerRef.current ?? undefined);
-          closeAndRestore();
-        }}
+        pending={pending}
+        error={error}
+        onConfirm={confirm}
       />
     </>
   );
@@ -139,6 +198,7 @@ function ConfirmTrigger({
   triggerRef,
   label,
   pendingLabel,
+  busy,
   className,
   testId,
   ariaLabel,
@@ -147,6 +207,7 @@ function ConfirmTrigger({
   triggerRef: RefObject<HTMLButtonElement | null>;
   label: string;
   pendingLabel?: string;
+  busy: boolean;
   className: string;
   testId: string;
   ariaLabel?: string;
@@ -154,18 +215,19 @@ function ConfirmTrigger({
 }) {
   const { pending } = useFormStatus();
   const ready = useConfirmHandlerReady();
+  const waiting = busy || pending;
   return (
     <button
       ref={triggerRef}
       type="submit"
-      disabled={pending || !ready}
+      disabled={waiting || !ready}
       className={className}
       data-testid={testId}
       data-text={dataText}
       aria-label={ariaLabel}
       aria-haspopup="dialog"
     >
-      {pending && pendingLabel ? pendingLabel : label}
+      {waiting && pendingLabel ? pendingLabel : label}
     </button>
   );
 }

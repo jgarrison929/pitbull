@@ -16,7 +16,8 @@ import { listCrews } from "@/server/plans";
 import {
   draftClaimForJob,
   getApprovalPendingByCostItem,
-  getReportedActualsForPlans,
+  getReportedActualsForOpenPlans,
+  type ReportLineActual,
 } from "@/server/progress";
 import { seedNow } from "@/server/seed-clock";
 
@@ -110,32 +111,48 @@ export async function loadJobPage(
   role: Role,
 ) {
   const caps = jobPageCaps(role);
-  // The change feed only needs the job number, so it overlaps the WBS read.
-  // SQL already drops foreman cost-language rows, so the preview limit is
-  // the 20 shown on the page plus a small spare. It does not load the feed.
+  const todayLA = planDateToday(seedNow());
+  // Every read is keyed by job number, so the WBS, plans, change orders, and
+  // the lock button share one round trip instead of waiting on the job id.
   const changesP = jobChanges(companyId, number, 40, 0, {
     excludeCostLanguage: role === "foreman",
   });
+  const changeOrdersP = listChangeOrders(companyId, number);
+  const laborMhP = laborMhMilliByCostItem(companyId, number);
+  const pagePlansP = getJobPagePlans(companyId, number, todayLA);
+  const reportedP = getReportedActualsForOpenPlans(companyId, number, todayLA);
+  const draftP = caps.canLock
+    ? draftClaimForJob(companyId, number)
+    : Promise.resolve(null);
+  const evP = caps.canEvEdit
+    ? getJobEvControls(companyId, number)
+    : Promise.resolve({ milestones: [], pmItems: [] });
+  const approvalP = getApprovalPendingByCostItem(companyId, number);
+  const crewsP = caps.canCreatePlan ? listCrews(companyId) : Promise.resolve([]);
   const p = await getJobCached(companyId, number);
   if (!p) return null;
 
-  const todayLA = planDateToday(seedNow());
-  const laborMhP = laborMhMilliByCostItem(companyId, p.job.id);
-  const pagePlansP = getJobPagePlans(companyId, p.job.id, todayLA);
-  const siblingsP = Promise.all([
+  const [
+    pagePlans,
+    reportedAll,
+    changes,
+    draftClaim,
+    evControls,
+    approvalPending,
+    coData,
+    crewRows,
+    laborMhByItem,
+  ] = await Promise.all([
+    pagePlansP,
+    reportedP,
     changesP,
-    caps.canLock
-      ? draftClaimForJob(companyId, p.job.id)
-      : Promise.resolve(null),
-    caps.canEvEdit
-      ? getJobEvControls(companyId, p.job.id)
-      : Promise.resolve({ milestones: [], pmItems: [] }),
-    getApprovalPendingByCostItem(companyId, p.job.id),
-    listChangeOrders(companyId, p.job.number),
-    caps.canCreatePlan ? listCrews(companyId) : Promise.resolve([]),
+    draftP,
+    evP,
+    approvalP,
+    changeOrdersP,
+    crewsP,
+    laborMhP,
   ]);
-
-  const pagePlans = await pagePlansP;
   // Pre-surface open headers — JobNewPlanSlot receives this (same as main).
   const plans = pagePlans.openPlans;
   const { open: openPlans, today } = jobPagePlanSurface(plans);
@@ -143,16 +160,10 @@ export async function loadJobPage(
   const reportable = openPlans.filter(
     (pl) => pl.status === "issued" || pl.status === "reported",
   );
-  const reportedP = getReportedActualsForPlans(
-    companyId,
-    reportable.map((pl) => pl.id),
-  );
-
-  const [
-    [changes, draftClaim, evControls, approvalPending, coData, crewRows],
-    reportedByPlan,
-    laborMhByItem,
-  ] = await Promise.all([siblingsP, reportedP, laborMhP]);
+  const reportedByPlan: Record<string, Record<string, ReportLineActual>> = {};
+  for (const pl of reportable) {
+    reportedByPlan[pl.id] = reportedAll[pl.id] ?? {};
+  }
 
   return {
     p,

@@ -99,6 +99,15 @@ export type ActionResult = {
   detailLines?: string[];
   /** Role, unknown job, or domain refusal — rail chip must not use success wording. */
   refused?: true;
+  /**
+   * progressClaim.lock inserts the action_runs row in the same statement as
+   * the lock. run() must not insert a second one.
+   */
+  logged?: true;
+  runId?: string;
+  runArgs?: RunArgs;
+  /** Seed-clock instant written to action_runs.created_at by the lock statement. */
+  createdAt?: string;
 };
 
 type ActionDef = {
@@ -107,7 +116,11 @@ type ActionDef = {
   roles?: Role[];
   /** Shows in the job change feed. WRITES is every action with this set. */
   writes?: true;
-  run(user: CurrentUser, args: JobArgs): Promise<ActionResult>;
+  run(
+    user: CurrentUser,
+    args: JobArgs,
+    ctx?: { prompt: string },
+  ): Promise<ActionResult>;
 };
 
 const day = (iso: string) =>
@@ -1364,37 +1377,45 @@ export const actions: Record<ActionName, ActionDef> = {
     title: "Lock a progress claim",
     writes: true,
     roles: ["pm", "executive"],
-    async run(user, { job }) {
+    async run(user, { job }, ctx) {
       if (!job)
         return {
           summary:
             "Which job's progress claim should I lock? Name the job number.",
         };
-      const j = await resolveJob(user, job);
-      if (!j) return unknownJob(user, job);
-      if (j.job.estimateStatus === "draft")
+      const href = `/app/jobs/${job}`;
+      const result = await lockProgressClaim(user.companyId, job, user.userId, {
+        prompt: ctx?.prompt ?? "Lock progress claim",
+        href,
+        requestedJob: job,
+      });
+      if (!result.ok && result.reason === "unknown") return unknownJob(user, job);
+      if (!result.ok && result.reason === "draft-estimate")
         return {
-          summary: `Approve the estimate on ${j.job.shortName} before locking a progress claim.`,
-          href: jobHref(j),
-          job: j.job.number,
+          summary: `Approve the estimate on ${result.shortName} before locking a progress claim.`,
+          href,
+          job,
           refused: true,
         };
-      const result = await lockProgressClaim(
-        user.companyId,
-        j.job.id,
-        user.userId,
-      );
       if (!result.ok)
         return {
-          summary: `There is no open draft progress claim on ${j.job.shortName} to lock.`,
-          href: jobHref(j),
-          job: j.job.number,
+          summary: `There is no open draft progress claim on ${"shortName" in result ? result.shortName : job} to lock.`,
+          href,
+          job,
           refused: true,
         };
       return {
-        summary: `Locked ${result.periodLabel} on ${j.job.shortName}: ${pluralCount(result.lines, "cost code")}. ${result.nextPeriodLabel} is now open as a draft.`,
-        href: jobHref(j),
-        job: j.job.number,
+        summary: result.summary,
+        href,
+        job,
+        ...(result.logged
+          ? {
+              logged: true as const,
+              runId: result.runId,
+              runArgs: result.runArgs ?? undefined,
+              createdAt: result.createdAt,
+            }
+          : {}),
       };
     },
   },
@@ -1807,12 +1828,16 @@ export async function run(
       lineRef: args.lineRef ?? args.job,
     };
   }
+  // Lock loads the job itself. A full WBS read here would be a second round trip
+  // before that statement, and the action refuses an unknown job on its own.
   const unknown =
-    effectiveArgs.job && !(await resolveJob(user, effectiveArgs.job));
+    action !== "progressClaim.lock" &&
+    effectiveArgs.job &&
+    !(await resolveJob(user, effectiveArgs.job));
   const result: ActionResult = unknown
     ? await unknownJob(user, effectiveArgs.job!)
     : allowed
-      ? await def.run(user, effectiveArgs)
+      ? await def.run(user, effectiveArgs, { prompt })
       : {
           summary: `${def.title} needs ${def.roles!.map((r) => roleNames[r]).join(" or ")}. You are signed in as ${roleNames[user.role]}. Switch role to try it.`,
           refused: true,
@@ -1820,6 +1845,31 @@ export async function run(
           job: effectiveArgs.job,
         };
   const refused = Boolean(result.refused);
+  // requested is the job the person named; job is the one the action acted on.
+  // They differ when the request named none and the action picked one.
+  const runArgs = {
+    requested: args.job ?? null,
+    // Role refusal never ran the action — still show the job they named.
+    job: result.job ?? effectiveArgs.job ?? null,
+    ...(result.line ? { line: result.line } : {}),
+    ...(result.href ? { href: result.href } : {}),
+    ...(effectiveArgs.planId ? { planId: effectiveArgs.planId } : {}),
+    ...(refused ? { refused: true as const } : {}),
+  } satisfies RunArgs;
+  // The lock write already inserted this row in the same statement.
+  if (result.logged && result.runId) {
+    return {
+      id: result.runId,
+      companyId: user.companyId,
+      userId: user.userId,
+      prompt,
+      action,
+      args: result.runArgs ?? runArgs,
+      summary: result.summary,
+      createdAt: result.createdAt ? new Date(result.createdAt) : seedNow(),
+      result,
+    };
+  }
   const [row] = await requireDb()
     .insert(actionRuns)
     .values({
@@ -1827,17 +1877,7 @@ export async function run(
       userId: user.userId,
       prompt,
       action,
-      // requested is the job the person named; job is the one the action acted on.
-      // They differ when the request named none and the action picked one.
-      args: {
-        requested: args.job ?? null,
-        // Role refusal never ran the action — still show the job they named.
-        job: result.job ?? effectiveArgs.job ?? null,
-        ...(result.line ? { line: result.line } : {}),
-        ...(result.href ? { href: result.href } : {}),
-        ...(effectiveArgs.planId ? { planId: effectiveArgs.planId } : {}),
-        ...(refused ? { refused: true as const } : {}),
-      } satisfies RunArgs,
+      args: runArgs,
       summary: result.summary,
     })
     .returning();

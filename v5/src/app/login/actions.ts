@@ -10,6 +10,7 @@ import {
 import {
   endSession,
   getCurrentUser,
+  invalidateSessionCache,
   requireUser,
   startSession,
   visitorHash,
@@ -49,6 +50,8 @@ export async function signIn(
 export async function resetDemo() {
   const user = await requireUser();
   await resetSandbox(user.companyId);
+  // The cached user still has the pre-reset seededAt. The redirect render must read the new one.
+  await invalidateSessionCache();
   // The shell layout shows sandbox data, so drop every cached segment under /app, not just the page.
   revalidatePath("/app", "layout");
   redirect("/app?reset=1");

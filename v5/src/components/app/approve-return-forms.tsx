@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState } from "react";
+import { useState } from "react";
 import { runActionState, type ActionState } from "@/app/app/assistant/actions";
 import { usePlanScope } from "@/components/app/plan-scope";
 import { ConfirmForm } from "@/components/form/confirm-form";
@@ -14,10 +14,10 @@ export function ApproveReportForm({
   jobNumber: string;
   planId: string;
 }) {
-  const [state, action] = useActionState<ActionState, FormData>(
-    runActionState,
-    {},
-  );
+  const [state, setState] = useState<ActionState>({});
+  const action = async (formData: FormData) => {
+    setState(await runActionState(state, formData));
+  };
   const scope = usePlanScope();
   const copy = approveReportCopy({
     jobNumber,
@@ -65,10 +65,10 @@ export function ReturnReportForm({
   jobNumber: string;
   planId: string;
 }) {
-  const [state, action] = useActionState<ActionState, FormData>(
-    runActionState,
-    {},
-  );
+  const [state, setState] = useState<ActionState>({});
+  const action = async (formData: FormData) => {
+    setState(await runActionState(state, formData));
+  };
   const scope = usePlanScope();
   const copy = returnReportCopy({
     jobNumber,

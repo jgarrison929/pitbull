@@ -26,7 +26,7 @@ describe("job page TTFB guards", () => {
     expect(src).toMatch(/from ["']@\/server\/job-changes["']/);
     expect(src).toMatch(/\bjobChanges\s*\(/);
     expect(src).toMatch(/timedLoadJobPage/);
-    expect(src).toMatch(/getReportedActualsForPlans/);
+    expect(src).toMatch(/getReportedActualsForOpenPlans/);
   });
 
   it("must-fail: proxy Server-Timing is only v5proxy", () => {
