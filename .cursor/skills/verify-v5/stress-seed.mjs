@@ -52,7 +52,8 @@ if (!db) {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(path.join(here, "../../../v5/package.json"));
 const { chromium } = require("@playwright/test");
-const postgres = require("postgres");
+// postgres.js v4 is ESM-only; Node require returns { default } (v3 exported the fn).
+const postgres = require("postgres").default;
 
 const base = args.url.replace(/\/$/, "");
 const sql = postgres(db.connectionString, { max: 1, onnotice: () => {} });
