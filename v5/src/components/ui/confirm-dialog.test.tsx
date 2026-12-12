@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { Component, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,6 +9,28 @@ import { ConfirmForm } from "@/components/form/confirm-form";
 afterEach(() => {
   cleanup();
 });
+
+class ControlFlowBoundary extends Component<
+  { children: ReactNode },
+  { digest: string | null }
+> {
+  state = { digest: null as string | null };
+
+  static getDerivedStateFromError(error: unknown) {
+    const digest =
+      typeof error === "object" && error !== null && "digest" in error
+        ? String((error as { digest?: unknown }).digest ?? "")
+        : "";
+    return { digest };
+  }
+
+  render() {
+    if (this.state.digest) {
+      return <div data-testid="control-flow" hidden>{this.state.digest}</div>;
+    }
+    return this.props.children;
+  }
+}
 
 function VoidHarness({ action }: { action: (formData: FormData) => void }) {
   return (
@@ -92,6 +115,119 @@ describe("ConfirmDialog", () => {
     expect(document.activeElement).toBe(cancel);
     await user.tab({ shift: true });
     expect(document.activeElement).toBe(confirm);
+  });
+
+  it("does not close until the action promise resolves", async () => {
+    const user = userEvent.setup();
+    let resolveAction: (() => void) | undefined;
+    const action = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAction = resolve;
+        }),
+    );
+    render(<VoidHarness action={action} />);
+    await user.click(screen.getByTestId("co-void"));
+    const click = user.click(screen.getByTestId("confirm-dialog-confirm"));
+
+    await waitFor(() => {
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(
+        (screen.getByTestId("confirm-dialog-confirm") as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    expect(screen.getByTestId("confirm-dialog").getAttribute("data-pending")).toBe(
+      "true",
+    );
+    expect(
+      (screen.getByTestId("confirm-dialog-cancel") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    resolveAction!();
+    await click;
+    await waitFor(() => {
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    });
+  });
+
+  it("shows Failed to fetch in the dialog and does not reject unhandled", async () => {
+    const user = userEvent.setup();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      event.preventDefault();
+      unhandled.push(event.reason);
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+    const action = vi.fn(async () => {
+      throw new Error("Failed to fetch");
+    });
+    render(<VoidHarness action={action} />);
+    await user.click(screen.getByTestId("co-void"));
+    await user.click(screen.getByTestId("confirm-dialog-confirm"));
+    await waitFor(() => {
+      expect(screen.getByTestId("confirm-dialog-error").textContent).toContain(
+        "Failed to fetch",
+      );
+    });
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(unhandled).toEqual([]);
+    window.removeEventListener("unhandledrejection", onUnhandled);
+  });
+
+  it("closes the dialog and propagates an expired-session redirect", async () => {
+    const user = userEvent.setup();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      event.preventDefault();
+      unhandled.push(event.reason);
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+    const redirect = new Error("NEXT_REDIRECT");
+    (redirect as Error & { digest: string }).digest =
+      "NEXT_REDIRECT;replace;/login;307;";
+    const action = vi.fn(async () => {
+      throw redirect;
+    });
+    render(
+      <ControlFlowBoundary>
+        <VoidHarness action={action} />
+      </ControlFlowBoundary>,
+    );
+    await user.click(screen.getByTestId("co-void"));
+    await user.click(screen.getByTestId("confirm-dialog-confirm"));
+    await waitFor(() => {
+      expect(screen.getByTestId("control-flow").textContent).toContain(
+        "NEXT_REDIRECT",
+      );
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByText("NEXT_REDIRECT")).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(unhandled).toEqual([]);
+    window.removeEventListener("unhandledrejection", onUnhandled);
+  });
+
+  it("shows the error and leaves the dialog open when the action rejects", async () => {
+    const user = userEvent.setup();
+    const action = vi.fn(async () => {
+      throw new Error("Could not lock this period.");
+    });
+    render(<VoidHarness action={action} />);
+    await user.click(screen.getByTestId("co-void"));
+    await user.click(screen.getByTestId("confirm-dialog-confirm"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("confirm-dialog-error").textContent).toContain(
+        "Could not lock this period.",
+      );
+    });
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    expect(
+      (screen.getByTestId("confirm-dialog-confirm") as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(action).toHaveBeenCalledTimes(1);
   });
 
   it("runs the action once on confirm and not before", async () => {

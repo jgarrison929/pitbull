@@ -1,6 +1,6 @@
 import "server-only";
 import { cache } from "react";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { requireDb } from "@/db";
 import {
   costItemMilestones,
@@ -29,6 +29,7 @@ import { todayPlanLabel, type TodayPlanLabel } from "@/lib/role-fit";
 import { overallStatus, type Status } from "@/lib/status";
 import { planDateToday, timeZoneForJob } from "@/lib/plan-date";
 import { portfolioRollupsSql } from "@/server/cost-rollups";
+import { jobRefPredicate } from "@/server/job-ref";
 import { seedNow } from "@/server/seed-clock";
 
 // The tenant boundary: every read takes the signed-in user's companyId and filters on it.
@@ -123,13 +124,16 @@ export const getPortfolio = cache(async function getPortfolio(
   asOf = seedNow(),
 ) {
   const db = requireDb();
-  const jobRows = await db
-    .select()
-    .from(jobs)
-    .where(eq(jobs.companyId, companyId))
-    .orderBy(asc(jobs.number));
-
-  const sums = await portfolioRollupsSql(companyId, asOf);
+  // Job list and leaf rollups share no dependency. Awaiting them in series
+  // was an extra round trip on every /app page, including the lock re-render.
+  const [jobRows, sums] = await Promise.all([
+    db
+      .select()
+      .from(jobs)
+      .where(eq(jobs.companyId, companyId))
+      .orderBy(asc(jobs.number)),
+    portfolioRollupsSql(companyId, asOf),
+  ]);
   const byJob = new Map(sums.map((s) => [s.job_id, s]));
   const portfolio = jobRows.map((job) => {
     const draft = isEstimateDraft(job);
@@ -376,7 +380,10 @@ async function listPlanHeaders(
     .innerJoin(users, eq(users.id, dailyPlans.foremanId))
     .innerJoin(crews, eq(crews.id, dailyPlans.crewId))
     .where(
-      and(eq(dailyPlans.companyId, companyId), eq(dailyPlans.jobId, jobId)),
+      and(
+        eq(dailyPlans.companyId, companyId),
+        jobRefPredicate(dailyPlans.jobId, companyId, jobId),
+      ),
     )
     .orderBy(asc(dailyPlans.planDate));
 }
@@ -447,14 +454,56 @@ export async function getJobPagePlans(
   openPlans: Awaited<ReturnType<typeof getPlansForJob>>;
   historyPlans: PlanHistorySummary[];
 }> {
-  const headers = await listPlanHeaders(companyId, jobId);
+  const db = requireDb();
+  // Headers, open-plan lines, and history totals are independent once the job
+  // id is known. Awaiting them in series was one round trip per step.
+  const [headers, joinedLines, totalRows] = await Promise.all([
+    listPlanHeaders(companyId, jobId),
+    db
+      .select({ line: dailyPlanLines, item: costItems })
+      .from(dailyPlanLines)
+      .innerJoin(costItems, eq(costItems.id, dailyPlanLines.costItemId))
+      .innerJoin(dailyPlans, eq(dailyPlans.id, dailyPlanLines.planId))
+      .where(
+        and(
+          eq(dailyPlanLines.companyId, companyId),
+          jobRefPredicate(dailyPlans.jobId, companyId, jobId),
+          sql`${dailyPlans.planDate} >= ${todayLA}`,
+        ),
+      )
+      .orderBy(asc(dailyPlanLines.sort)),
+    db
+      .select({
+        planId: dailyPlanLines.planId,
+        lineCount: sql<number>`count(*)::int`.mapWith(Number),
+        manHours: sql<number>`(sum(${dailyPlanLines.workers} * ${dailyPlanLines.hoursTenths})::float8 / 10)`.mapWith(
+          Number,
+        ),
+      })
+      .from(dailyPlanLines)
+      .innerJoin(dailyPlans, eq(dailyPlans.id, dailyPlanLines.planId))
+      .where(
+        and(
+          eq(dailyPlanLines.companyId, companyId),
+          jobRefPredicate(dailyPlans.jobId, companyId, jobId),
+          lt(dailyPlans.planDate, todayLA),
+        ),
+      )
+      .groupBy(dailyPlanLines.planId),
+  ]);
   const openHeaders = headers.filter(({ plan }) => plan.planDate >= todayLA);
   const historyHeaders = headers.filter(({ plan }) => plan.planDate < todayLA);
-
-  const linesByPlan = await loadPlanLinesByPlanId(
-    companyId,
-    openHeaders.map(({ plan }) => plan.id),
-  );
+  const linesByPlan = new Map<string, ReturnType<typeof planLine>[]>();
+  for (const row of joinedLines) {
+    const mapped = planLine(row.line, row.item);
+    const list = linesByPlan.get(row.line.planId);
+    if (list) list.push(mapped);
+    else linesByPlan.set(row.line.planId, [mapped]);
+  }
+  const totals = new Map<string, { lineCount: number; manHours: number }>();
+  for (const r of totalRows) {
+    totals.set(r.planId, { lineCount: r.lineCount, manHours: r.manHours });
+  }
 
   const openPlans = openHeaders.map(({ plan, foreman, crew }) => ({
     ...plan,
@@ -462,32 +511,6 @@ export async function getJobPagePlans(
     foreman,
     lines: linesByPlan.get(plan.id) ?? [],
   }));
-
-  const historyIds = historyHeaders.map(({ plan }) => plan.id);
-  const totals = new Map<string, { lineCount: number; manHours: number }>();
-  if (historyIds.length) {
-    const db = requireDb();
-    const rows = await db
-      .select({
-        planId: dailyPlanLines.planId,
-        lineCount: sql<number>`count(*)::int`.mapWith(Number),
-        // Same formula as planLine manHours: (workers * hoursTenths) / 10.
-        manHours: sql<number>`(sum(${dailyPlanLines.workers} * ${dailyPlanLines.hoursTenths})::float8 / 10)`.mapWith(
-          Number,
-        ),
-      })
-      .from(dailyPlanLines)
-      .where(
-        and(
-          eq(dailyPlanLines.companyId, companyId),
-          inArray(dailyPlanLines.planId, historyIds),
-        ),
-      )
-      .groupBy(dailyPlanLines.planId);
-    for (const r of rows) {
-      totals.set(r.planId, { lineCount: r.lineCount, manHours: r.manHours });
-    }
-  }
 
   const historyPlans: PlanHistorySummary[] = historyHeaders
     .map(({ plan, crew }) => {
@@ -575,7 +598,7 @@ export async function getJobEvControls(companyId: string, jobId: string) {
       .where(
         and(
           eq(costItemMilestones.companyId, companyId),
-          eq(costItems.jobId, jobId),
+          jobRefPredicate(costItems.jobId, companyId, jobId),
           eq(costItems.isLeaf, true),
         ),
       )
@@ -590,7 +613,7 @@ export async function getJobEvControls(companyId: string, jobId: string) {
       .where(
         and(
           eq(costItems.companyId, companyId),
-          eq(costItems.jobId, jobId),
+          jobRefPredicate(costItems.jobId, companyId, jobId),
           eq(costItems.evMethod, "pm_percent"),
           eq(costItems.isLeaf, true),
         ),
@@ -605,7 +628,7 @@ export async function getJobEvControls(companyId: string, jobId: string) {
       .where(
         and(
           eq(pmPercentLogs.companyId, companyId),
-          eq(costItems.jobId, jobId),
+          jobRefPredicate(costItems.jobId, companyId, jobId),
         ),
       )
       .orderBy(desc(pmPercentLogs.at)),

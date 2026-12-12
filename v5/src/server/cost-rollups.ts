@@ -1,6 +1,7 @@
 import "server-only";
 import { sql } from "drizzle-orm";
 import { requireDb } from "@/db";
+import { jobRefPredicate } from "@/server/job-ref";
 import { costEntries, costItems, progressClaims } from "@/db/schema";
 import { rollupFromTotals, type Rollup } from "@/lib/ev";
 import { seedNow } from "@/server/seed-clock";
@@ -307,7 +308,7 @@ async function laborMhMilliGrouped(
   const db = requireDb();
   const scopeSql =
     "jobId" in scope
-      ? sql`and ${costItems.jobId} = ${scope.jobId}`
+      ? sql`and ${jobRefPredicate(costItems.jobId, companyId, scope.jobId)}`
       : sql`and ${costEntries.costItemId} = ${scope.costItemId}`;
   const rows = await db.execute<{
     cost_item_id: string;

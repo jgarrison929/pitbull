@@ -9,6 +9,7 @@ import {
   changeOrders,
   costItems,
   jobs,
+  progressClaims,
   users,
 } from "@/db/schema";
 import { categoryTotal, emptyCategories, type CostCategories } from "@/lib/budget";
@@ -486,16 +487,41 @@ async function loadBudgetItems(
   const scope = and(eq(costItems.companyId, job.companyId), eq(costItems.jobId, job.id));
   const select = () =>
     q.select().from(costItems).where(and(scope, inArray(costItems.id, ids))).orderBy(asc(costItems.id));
-  const rows = ids.length ? await (opts.lock ? select().for("update") : select()) : [];
-  const taken = newCodes.length
-    ? await q
-        .select({ code: costItems.code })
-        .from(costItems)
-        .where(and(scope, inArray(costItems.code, newCodes)))
-    : [];
+  const [rows, taken] = await Promise.all([
+    ids.length ? (opts.lock ? select().for("update") : select()) : Promise.resolve([]),
+    newCodes.length
+      ? q
+          .select({ code: costItems.code })
+          .from(costItems)
+          .where(and(scope, inArray(costItems.code, newCodes)))
+      : Promise.resolve([] as { code: string }[]),
+  ]);
   return {
     items: new Map(rows.map((r) => [r.id, budgetItem(r)])),
     codesOnJob: new Set(taken.map((t) => t.code)),
+  };
+}
+
+/** Same maps as loadBudgetItems, from rows already fetched with the order list. */
+function budgetContextFromRows(rows: readonly ItemRow[], lines: readonly CoLine[]) {
+  const ids = new Set(
+    lines.flatMap((l) =>
+      l.target.kind === "existing"
+        ? [l.target.costItemId]
+        : l.target.parentId
+          ? [l.target.parentId]
+          : [],
+    ),
+  );
+  const newCodes = new Set(
+    lines.flatMap((l) => (l.target.kind === "new" ? [l.target.code] : [])),
+  );
+  const sorted = [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return {
+    items: new Map(
+      sorted.filter((r) => ids.has(r.id)).map((r) => [r.id, budgetItem(r)]),
+    ),
+    codesOnJob: new Set(sorted.filter((r) => newCodes.has(r.code)).map((r) => r.code)),
   };
 }
 
@@ -675,58 +701,60 @@ export async function listChangeOrders(
   now = getSeedClock(),
 ): Promise<JobChangeOrders | null> {
   const db = requireDb();
-  const [job] = await db
-    .select()
-    .from(jobs)
-    .where(and(eq(jobs.companyId, companyId), eq(jobs.number, jobNumber)))
-    .limit(1);
-  if (!job) return null;
-
-  const cos = await db
-    .select()
-    .from(changeOrders)
-    .where(and(eq(changeOrders.companyId, companyId), eq(changeOrders.jobId, job.id)))
-    .orderBy(desc(changeOrders.number));
-  const coIds = cos.map((c) => c.id);
-  const needsLock = cos.some((c) => c.status === "priced");
-  // Lines, events, and budget sums are independent — overlap RTTs.
-  const [lineRows, events, sumRows, lockAt] = await Promise.all([
-    coIds.length
-      ? db
-          .select({
-            line: changeOrderLines,
-            code: costItems.code,
-            description: costItems.description,
-            unit: costItems.unit,
-            parentCode: parentItems.code,
-          })
-          .from(changeOrderLines)
-          .leftJoin(costItems, eq(costItems.id, changeOrderLines.costItemId))
-          .leftJoin(parentItems, eq(parentItems.id, changeOrderLines.newParentId))
-          .where(inArray(changeOrderLines.changeOrderId, coIds))
-          .orderBy(asc(changeOrderLines.sort))
-      : Promise.resolve(
-          [] as {
-            line: typeof changeOrderLines.$inferSelect;
-            code: string | null;
-            description: string | null;
-            unit: string | null;
-            parentCode: string | null;
-          }[],
+  // Every read joins the job by number, so the page does not wait for a job-id
+  // query before the orders, lines, and budget rows.
+  const onThisJob = sql`${jobs.companyId} = ${companyId} and ${jobs.number} = ${jobNumber}`;
+  const jobIdIn = (
+    column: typeof changeOrders.jobId | typeof costItems.jobId | typeof progressClaims.jobId,
+  ) => sql`${column} in (select ${jobs.id} from ${jobs} where ${onThisJob})`;
+  const [jobRows, cos, lineRows, events, sumRows, lockRows, budgetRows] = await Promise.all([
+    db
+      .select()
+      .from(jobs)
+      .where(and(eq(jobs.companyId, companyId), eq(jobs.number, jobNumber)))
+      .limit(1),
+    db
+      .select()
+      .from(changeOrders)
+      .where(and(eq(changeOrders.companyId, companyId), jobIdIn(changeOrders.jobId)))
+      .orderBy(desc(changeOrders.number)),
+    db
+      .select({
+        line: changeOrderLines,
+        code: costItems.code,
+        description: costItems.description,
+        unit: costItems.unit,
+        parentCode: parentItems.code,
+      })
+      .from(changeOrderLines)
+      .innerJoin(
+        changeOrders,
+        eq(changeOrders.id, changeOrderLines.changeOrderId),
+      )
+      .leftJoin(costItems, eq(costItems.id, changeOrderLines.costItemId))
+      .leftJoin(parentItems, eq(parentItems.id, changeOrderLines.newParentId))
+      .where(
+        and(
+          eq(changeOrderLines.companyId, companyId),
+          jobIdIn(changeOrders.jobId),
         ),
-    coIds.length
-      ? db
-          .select({ e: changeOrderEvents, actorName: users.name })
-          .from(changeOrderEvents)
-          .leftJoin(users, eq(users.id, changeOrderEvents.actorId))
-          .where(inArray(changeOrderEvents.changeOrderId, coIds))
-          .orderBy(asc(changeOrderEvents.at))
-      : Promise.resolve(
-          [] as {
-            e: typeof changeOrderEvents.$inferSelect;
-            actorName: string | null;
-          }[],
+      )
+      .orderBy(asc(changeOrderLines.sort)),
+    db
+      .select({ e: changeOrderEvents, actorName: users.name })
+      .from(changeOrderEvents)
+      .innerJoin(
+        changeOrders,
+        eq(changeOrders.id, changeOrderEvents.changeOrderId),
+      )
+      .leftJoin(users, eq(users.id, changeOrderEvents.actorId))
+      .where(
+        and(
+          eq(changeOrderEvents.companyId, companyId),
+          jobIdIn(changeOrders.jobId),
         ),
+      )
+      .orderBy(asc(changeOrderEvents.at)),
     db
       .select({
         original: sql<number>`coalesce(sum(${costItems.obLaborCents} + ${costItems.obMaterialCents} + ${costItems.obEquipmentCents} + ${costItems.obSubCents}), 0)`.mapWith(
@@ -740,12 +768,30 @@ export async function listChangeOrders(
       .where(
         and(
           eq(costItems.companyId, companyId),
-          eq(costItems.jobId, job.id),
+          jobIdIn(costItems.jobId),
           eq(costItems.isLeaf, true),
         ),
       ),
-    needsLock ? lastLockDate(companyId, job.id) : Promise.resolve(null),
+    db
+      .select({ lockedAt: progressClaims.lockedAt })
+      .from(progressClaims)
+      .where(
+        and(
+          eq(progressClaims.companyId, companyId),
+          jobIdIn(progressClaims.jobId),
+          eq(progressClaims.status, "locked"),
+        ),
+      )
+      .orderBy(desc(progressClaims.lockedAt))
+      .limit(1),
+    db
+      .select()
+      .from(costItems)
+      .where(and(eq(costItems.companyId, companyId), jobIdIn(costItems.jobId))),
   ]);
+  const job = jobRows[0];
+  if (!job) return null;
+  const lockAt = lockRows[0]?.lockedAt ?? null;
   const [sums] = sumRows;
 
   const byCo = new Map<string, typeof lineRows>();
@@ -761,7 +807,7 @@ export async function listChangeOrders(
     priced.map(async (co) => {
       const rows = byCo.get(co.id) ?? [];
       const lines = rows.map((r) => toCoLine(r.line));
-      const ctx = await loadBudgetItems(db, job, lines, { lock: false });
+      const ctx = budgetContextFromRows(budgetRows, lines);
       const p = planApproval(
         {
           ...ctx,

@@ -183,3 +183,90 @@ test("Cancel leaves the Harbor estimate unapproved", async ({ page }) => {
     "Approved the estimate",
   );
 });
+
+test("Lock period stays pending until the commit, then reload shows the next period", async ({
+  page,
+}) => {
+  test.setTimeout(240_000);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await signIn(page, "executive");
+  const timings: number[] = [];
+
+  for (let i = 0; i < 20; i++) {
+    await page.goto("/app/jobs/25-031");
+    const trigger = page.getByTestId("lock-claim");
+    await expect(trigger).toBeEnabled();
+    const label = (await trigger.innerText()).trim();
+    const match = label.match(/Period (\d+)/);
+    expect(match, label).not.toBeNull();
+    const current = Number(match![1]);
+
+    await trigger.click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("confirm-dialog-confirm")).toHaveText(
+      "Lock period",
+    );
+
+    let responded = false;
+    const responsePromise = page.waitForResponse((res) => {
+      const req = res.request();
+      return (
+        req.method() === "POST" &&
+        new URL(req.url()).pathname === "/app/jobs/25-031"
+      );
+    });
+    void responsePromise.then(() => {
+      responded = true;
+    });
+
+    await page.evaluate(() => performance.clearResourceTimings());
+    const wallStart = Date.now();
+    await dialog.getByTestId("confirm-dialog-confirm").click();
+    const pending = await dialog
+      .getAttribute("data-pending")
+      .catch(() => null);
+    // Still open means the action has not settled. Closed means the response
+    // already landed — the dialog must not dismiss before that.
+    if (pending === null) expect(responded).toBe(true);
+    else expect(pending).toBe("true");
+
+    await responsePromise;
+    const wallMs = Date.now() - wallStart;
+    const resourceMs = await page.evaluate(() => {
+      const entries = performance.getEntriesByType(
+        "resource",
+      ) as PerformanceResourceTiming[];
+      const hit = [...entries]
+        .reverse()
+        .find(
+          (entry) =>
+            entry.initiatorType === "fetch" &&
+            entry.name.includes("/app/jobs/25-031"),
+        );
+      if (!hit || hit.responseEnd <= 0 || hit.requestStart < 0) return null;
+      return hit.responseEnd - hit.requestStart;
+    });
+    const serverMs = resourceMs ?? wallMs;
+    expect(serverMs).toBeGreaterThan(0);
+    expect(serverMs).toBeLessThan(500);
+    timings.push(Math.round(serverMs));
+
+    await expect(dialog).toBeHidden();
+    await page.reload();
+    await expect(page.getByTestId("lock-claim")).toContainText(
+      `Period ${current + 1}`,
+    );
+    await expect(page.getByTestId("lock-claim")).not.toContainText(
+      `Period ${current}`,
+    );
+  }
+
+  console.log(
+    JSON.stringify({
+      loops: timings.length,
+      maxMs: Math.max(...timings),
+      timings,
+    }),
+  );
+});
