@@ -37,6 +37,13 @@ export const CI_GATE_CACHE_TTL_MS = 5 * 60 * 1000;
 /** After a GitHub transport/API error (or unknown), retry sooner. */
 export const CI_GATE_ERROR_TTL_MS = 20_000;
 
+/**
+ * Cold start, when nothing has been observed yet. The response waits at most
+ * this long for the first lookup, then renders unknown. A cached observation
+ * is never held for this wait.
+ */
+export const CI_GATE_COLD_WAIT_MS = 1_000;
+
 type CheckRunsResponse = {
   check_runs?: Array<{
     name: string;
@@ -60,13 +67,33 @@ type LookupOutcome =
   | { kind: "error" };
 
 const cache = new Map<string, CacheEntry>();
-/** One in-flight lookup per commit so TTL expiry does not stampede GitHub. */
-const inflight = new Map<string, Promise<CiGateObservation>>();
+
+type Flight = {
+  promise: Promise<CiGateObservation>;
+  startedAt: number;
+};
+
+/** One in-flight lookup per commit so a refresh does not stampede GitHub. */
+const inflight = new Map<string, Flight>();
+
+/**
+ * Bumped when the cache is cleared so a refresh that is already in flight
+ * cannot write back into a cache a test (or a new process) just dropped.
+ */
+let epoch = 0;
 
 /** Test helper: drop cached lookups and in-flight work between cases. */
 export function clearCiGateCache(): void {
+  epoch += 1;
   cache.clear();
   inflight.clear();
+}
+
+/** The refresh already running for this commit, if any. Does not start one. */
+export function ciGateRefresh(
+  commit: string,
+): Promise<CiGateObservation> | null {
+  return inflight.get(commit)?.promise ?? null;
 }
 
 function observationFromEntry(
@@ -154,10 +181,16 @@ export function rememberCiGate(
 }
 
 /**
- * Page path for /status and /health. A fresh cache entry is returned as-is.
- * Past the TTL (or a cold cache), GitHub is refreshed before the response:
- * a successful check is served fresh. A failed refresh keeps last-good,
- * marked stale, with the real age. Concurrent callers share one lookup.
+ * Page path for /status and /health.
+ *
+ * A fresh cache entry is returned as-is. Past the TTL, the last observation
+ * is returned immediately, marked stale with its real age, and one refresh
+ * runs in the background. Callers do not wait on GitHub.
+ *
+ * With no observation yet, the first lookup is awaited for at most
+ * {@link CI_GATE_COLD_WAIT_MS}. If it has not landed, the response is
+ * unknown and the lookup keeps running. The next read sees the result
+ * when that lookup finishes. Concurrent callers share the one lookup.
  */
 export async function ciGateForRequest(
   commit: string,
@@ -176,10 +209,37 @@ export async function ciGateForRequest(
   }
   const peeked = peekCiGate(commit, now);
   if (peeked.fresh) return peeked.fresh;
-  // Stale or never observed: wait for this refresh. Returning the old
-  // observation first made /health flap (stale, then fresh) on a commit
-  // whose ci-gate had already passed.
-  return fetchCiGate(commit, env, fetchFn, now);
+
+  if (peeked.lastGood) {
+    beginRefresh(commit, env, fetchFn, now);
+    return {
+      result: peeked.lastGood,
+      stale: true,
+      ageMs: peeked.ageMs,
+    };
+  }
+
+  const flight = beginRefresh(commit, env, fetchFn, now);
+  const elapsed = Math.max(0, now() - flight.startedAt);
+  const remaining = CI_GATE_COLD_WAIT_MS - elapsed;
+  if (remaining <= 0) {
+    return { result: "unknown", stale: false, ageMs: null };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), remaining);
+  });
+  try {
+    const outcome = await Promise.race([
+      flight.promise.then((obs) => ({ kind: "done" as const, obs })),
+      timeout.then(() => ({ kind: "timeout" as const })),
+    ]);
+    if (outcome.kind === "done") return outcome.obs;
+    return { result: "unknown", stale: false, ageMs: null };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function fetchCiGate(
@@ -196,16 +256,27 @@ export async function fetchCiGate(
   const hit = cache.get(commit);
   if (hit && hit.expiresAt > t) return observationFromEntry(hit, t);
 
+  return beginRefresh(commit, env, fetchFn, now).promise;
+}
+
+function beginRefresh(
+  commit: string,
+  env: Record<string, string | undefined>,
+  fetchFn: typeof fetch,
+  now: () => number,
+): Flight {
   const existing = inflight.get(commit);
   if (existing) return existing;
-
-  const promise = refreshCiGate(commit, env, fetchFn, now);
-  inflight.set(commit, promise);
-  try {
-    return await promise;
-  } finally {
-    if (inflight.get(commit) === promise) inflight.delete(commit);
-  }
+  const startedAt = now();
+  const promise = refreshCiGate(commit, env, fetchFn, now).finally(() => {
+    if (inflight.get(commit)?.promise === promise) inflight.delete(commit);
+  });
+  // The page returns before this settles. A rejection must not become
+  // an unhandled rejection. Awaiters still see the original failure.
+  void promise.catch(() => {});
+  const flight: Flight = { promise, startedAt };
+  inflight.set(commit, flight);
+  return flight;
 }
 
 async function refreshCiGate(
@@ -214,9 +285,13 @@ async function refreshCiGate(
   fetchFn: typeof fetch,
   now: () => number,
 ): Promise<CiGateObservation> {
+  const myEpoch = epoch;
   const t = now();
   const prev = cache.get(commit);
   const outcome = await lookupCiGate(commit, env, fetchFn);
+  if (myEpoch !== epoch) {
+    return { result: "unknown", stale: false, ageMs: null };
+  }
 
   if (outcome.kind === "error") {
     const kept = prev?.lastGood;

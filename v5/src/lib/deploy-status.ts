@@ -9,6 +9,7 @@ import {
 import { getBuildInfo, type BuildInfo } from "@/lib/build-info";
 import {
   ciGateForRequest,
+  ciGateRefresh,
   peekCiGate,
   rememberCiGate,
   type CiGatePeek,
@@ -121,13 +122,14 @@ function observedNewer(before: CiGatePeek, after: CiGatePeek): boolean {
 
 /**
  * ci-gate for a page render, keyed to this deploy's commit SHA.
- * Memory and the app_settings row for that SHA answer while they are inside
- * the TTL. Past the TTL, GitHub is refreshed before the response.
+ * Memory and the app_settings row answer without waiting on GitHub. Past the
+ * TTL the last result is served stale, with its real age, and one refresh
+ * runs in the background. A cold cache waits at most about a second.
  *
- * A successful refresh is fresh and is written back so the next process does
- * not keep the previous `updatedAt`. A failed refresh keeps the last result,
- * stays stale, and does not rewrite the row — that would reset the age.
- * The write happens on this request, not on a floating task.
+ * A successful refresh is written back so the next process does not keep the
+ * previous `updatedAt`. A failed refresh keeps the last result, stays stale,
+ * and does not rewrite the row — that would reset the age. The write follows
+ * the refresh, so a stale response is not held open for it.
  */
 async function loadCiGate(
   commit: string,
@@ -144,8 +146,18 @@ async function loadCiGate(
   }
   const before = peekCiGate(commit);
   const gate = await ciGateForRequest(commit, env, fetchFn);
-  if (database && observedNewer(before, peekCiGate(commit))) {
-    await writeStoredCiGate(database, commit, gate.result);
+  if (database) {
+    const persist = async () => {
+      const after = peekCiGate(commit);
+      if (!observedNewer(before, after) || !after.fresh) return false;
+      await writeStoredCiGate(database, commit, after.fresh.result);
+      return true;
+    };
+    const wrote = await persist();
+    const flight = ciGateRefresh(commit);
+    if (!wrote && flight) {
+      void flight.then(() => persist()).catch(() => {});
+    }
   }
   return gate;
 }

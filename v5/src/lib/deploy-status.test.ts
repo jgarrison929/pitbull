@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@/db";
 import {
   CI_GATE_CACHE_TTL_MS,
+  ciGateRefresh,
   clearCiGateCache,
   formatCiGateLabel,
 } from "./ci-gate";
@@ -85,7 +86,7 @@ describe("getDeployStatus ci-gate traffic", () => {
     ).toBe("pass");
   });
 
-  it("an old stored pass is refreshed before the response and then fresh", async () => {
+  it("an old stored pass is served stale, then the background refresh is fresh", async () => {
     const full = "0123456789abcdef0123456789abcdef01234567";
     const observedAt = new Date(Date.now() - CI_GATE_CACHE_TTL_MS - 60_000);
     const fetchFn = vi.fn(async () =>
@@ -96,27 +97,47 @@ describe("getDeployStatus ci-gate traffic", () => {
       }),
     );
     const writes: StoredWrite[] = [];
+    const started = Date.now();
     const status = await getDeployStatus(
       { RAILWAY_GIT_COMMIT_SHA: full },
       fetchFn,
       mockStoredDb({ value: `${full} pass`, updatedAt: observedAt }, writes),
     );
+    expect(Date.now() - started).toBeLessThan(200);
     expect(status.ciGate).toBe("pass");
-    expect(status.ciGateStale).toBe(false);
-    expect(status.ciGateAgeMs).toBe(0);
+    expect(status.ciGateStale).toBe(true);
+    expect(status.ciGateAgeMs).toBeGreaterThanOrEqual(CI_GATE_CACHE_TTL_MS);
     expect(fetchFn).toHaveBeenCalledOnce();
     expect(fetchFn).toHaveBeenCalledWith(
       expect.stringContaining(`/commits/${full}/`),
       expect.anything(),
     );
-    expect(writes).toHaveLength(1);
-    expect(writes[0]?.value).toBe(`${full} pass`);
-    expect(writes[0]!.updatedAt.getTime()).toBeGreaterThan(observedAt.getTime());
     expect(
       formatCiGateLabel({
         result: status.ciGate,
         stale: status.ciGateStale,
         ageMs: status.ciGateAgeMs,
+      }),
+    ).toMatch(/^pass \(stale \d+s\)$/);
+
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]?.value).toBe(`${full} pass`);
+    expect(writes[0]!.updatedAt.getTime()).toBeGreaterThan(observedAt.getTime());
+
+    const fresh = await getDeployStatus(
+      { RAILWAY_GIT_COMMIT_SHA: full },
+      fetchFn,
+      mockStoredDb({ value: `${full} pass`, updatedAt: observedAt }, writes),
+    );
+    expect(fresh.ciGate).toBe("pass");
+    expect(fresh.ciGateStale).toBe(false);
+    expect(fresh.ciGateAgeMs).toBeLessThan(CI_GATE_CACHE_TTL_MS);
+    expect(fetchFn).toHaveBeenCalledOnce();
+    expect(
+      formatCiGateLabel({
+        result: fresh.ciGate,
+        stale: fresh.ciGateStale,
+        ageMs: fresh.ciGateAgeMs,
       }),
     ).toBe("pass");
 
@@ -181,6 +202,54 @@ describe("getDeployStatus ci-gate traffic", () => {
     expect(status.ciGate).toBe("fail");
     expect(status.ciGateStale).toBe(false);
     expect(writes.map((w) => w.value)).toEqual([`${full} fail`]);
+  });
+
+  it("concurrent stale reads share one upstream refresh", async () => {
+    const full = "cccccccccccccccccccccccccccccccccccccccc";
+    const observedAt = new Date(Date.now() - CI_GATE_CACHE_TTL_MS - 8_000);
+    let release!: (response: Response) => void;
+    const fetchFn = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const env = { RAILWAY_GIT_COMMIT_SHA: full };
+    const db = mockStoredDb(
+      { value: `${full} pass`, updatedAt: observedAt },
+      [],
+    );
+    const started = Date.now();
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () => getDeployStatus(env, fetchFn, db)),
+    );
+    expect(Date.now() - started).toBeLessThan(300);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    for (const status of results) {
+      expect(status.ciGate).toBe("pass");
+      expect(status.ciGateStale).toBe(true);
+      expect(status.ciGateAgeMs).toBeGreaterThanOrEqual(CI_GATE_CACHE_TTL_MS);
+      expect(
+        formatCiGateLabel({
+          result: status.ciGate,
+          stale: status.ciGateStale,
+          ageMs: status.ciGateAgeMs,
+        }),
+      ).toMatch(/^pass \(stale \d+s\)$/);
+    }
+
+    release(
+      Response.json({
+        check_runs: [
+          { name: "ci-gate", status: "completed", conclusion: "success" },
+        ],
+      }),
+    );
+    await ciGateRefresh(full);
+    const fresh = await getDeployStatus(env, fetchFn, db);
+    expect(fresh.ciGate).toBe("pass");
+    expect(fresh.ciGateStale).toBe(false);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 
   it("outage after a stored pass reports stale=true and pass (stale Ns)", async () => {
