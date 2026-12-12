@@ -1,3 +1,5 @@
+import { after } from "next/server";
+
 /** Looks up the GitHub Actions `ci-gate` check for a commit. Public repos need no token. */
 
 export type CiGateResult = "pass" | "fail" | "pending" | "unknown";
@@ -37,6 +39,13 @@ export const CI_GATE_CACHE_TTL_MS = 5 * 60 * 1000;
 /** After a GitHub transport/API error (or unknown), retry sooner. */
 export const CI_GATE_ERROR_TTL_MS = 20_000;
 
+/**
+ * Cold start, when nothing has been observed yet. The response waits at most
+ * this long for the first lookup, then renders unknown. A cached observation
+ * is never held for this wait.
+ */
+export const CI_GATE_COLD_WAIT_MS = 1_000;
+
 type CheckRunsResponse = {
   check_runs?: Array<{
     name: string;
@@ -60,13 +69,33 @@ type LookupOutcome =
   | { kind: "error" };
 
 const cache = new Map<string, CacheEntry>();
-/** One in-flight lookup per commit so TTL expiry does not stampede GitHub. */
-const inflight = new Map<string, Promise<CiGateObservation>>();
+
+type Flight = {
+  promise: Promise<CiGateObservation>;
+  startedAt: number;
+};
+
+/** One in-flight lookup per commit so a refresh does not stampede GitHub. */
+const inflight = new Map<string, Flight>();
+
+/**
+ * Bumped when the cache is cleared so a refresh that is already in flight
+ * cannot write back into a cache a test (or a new process) just dropped.
+ */
+let epoch = 0;
 
 /** Test helper: drop cached lookups and in-flight work between cases. */
 export function clearCiGateCache(): void {
+  epoch += 1;
   cache.clear();
   inflight.clear();
+}
+
+/** The refresh already running for this commit, if any. Does not start one. */
+export function ciGateRefresh(
+  commit: string,
+): Promise<CiGateObservation> | null {
+  return inflight.get(commit)?.promise ?? null;
 }
 
 function observationFromEntry(
@@ -154,16 +183,53 @@ export function rememberCiGate(
 }
 
 /**
- * Page path for /status and /health. A fresh cache entry is returned as-is.
- * Past the TTL (or a cold cache), GitHub is refreshed before the response:
- * a successful check is served fresh. A failed refresh keeps last-good,
- * marked stale, with the real age. Concurrent callers share one lookup.
+ * Runs `task` only after the current response has finished.
+ *
+ * Starting the GitHub fetch during the render keeps Next's /status stream
+ * open until that fetch settles (about 5s when the upstream hangs). `after`
+ * waits for the response `close` event, then runs the task. Outside a
+ * request (unit tests) there is no response to detach from, so the task
+ * starts immediately.
+ */
+function scheduleDetached(task: () => Promise<void>): void {
+  const run = () => {
+    void task().catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[ci-gate] background refresh failed: ${message}`);
+    });
+  };
+  try {
+    after(() => {
+      run();
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.includes("outside a request scope")) {
+      run();
+      return;
+    }
+    console.error(`[ci-gate] background refresh failed: ${message}`);
+  }
+}
+
+/**
+ * Page path for /status and /health.
+ *
+ * A fresh cache entry is returned as-is. Past the TTL, the last observation
+ * is returned immediately, marked stale with its real age. The refresh is
+ * not started until the response has closed, and only one runs at a time.
+ *
+ * With no observation yet, the first lookup is awaited for at most
+ * {@link CI_GATE_COLD_WAIT_MS}. If it has not landed, the response is
+ * unknown and the lookup keeps running. The next read sees the result
+ * when that lookup finishes. Concurrent callers share the one lookup.
  */
 export async function ciGateForRequest(
   commit: string,
   env: Record<string, string | undefined> = process.env,
   fetchFn: typeof fetch = fetch,
   now: () => number = Date.now,
+  onSettled?: (observation: CiGateObservation) => Promise<void> | void,
 ): Promise<CiGateObservation> {
   const override = env.CI_GATE_RESULT?.trim().toLowerCase();
   if (
@@ -176,10 +242,49 @@ export async function ciGateForRequest(
   }
   const peeked = peekCiGate(commit, now);
   if (peeked.fresh) return peeked.fresh;
-  // Stale or never observed: wait for this refresh. Returning the old
-  // observation first made /health flap (stale, then fresh) on a commit
-  // whose ci-gate had already passed.
-  return fetchCiGate(commit, env, fetchFn, now);
+
+  if (peeked.lastGood) {
+    const stale = {
+      result: peeked.lastGood,
+      stale: true,
+      ageMs: peeked.ageMs,
+    };
+    // Do not call fetch, and do not touch its promise, while rendering.
+    scheduleDetached(async () => {
+      const observation = await beginRefresh(commit, env, fetchFn, now).promise;
+      if (onSettled) await onSettled(observation);
+    });
+    return stale;
+  }
+
+  const flight = beginRefresh(commit, env, fetchFn, now);
+  const elapsed = Math.max(0, now() - flight.startedAt);
+  const remaining = CI_GATE_COLD_WAIT_MS - elapsed;
+  if (remaining <= 0) {
+    return { result: "unknown", stale: false, ageMs: null };
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), remaining);
+  });
+  try {
+    const outcome = await Promise.race([
+      flight.promise.then((obs) => ({ kind: "done" as const, obs })),
+      timeout.then(() => ({ kind: "timeout" as const })),
+    ]);
+    if (outcome.kind === "done") {
+      if (onSettled) await onSettled(outcome.obs);
+      return outcome.obs;
+    }
+    scheduleDetached(async () => {
+      const observation = await flight.promise;
+      if (onSettled) await onSettled(observation);
+    });
+    return { result: "unknown", stale: false, ageMs: null };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function fetchCiGate(
@@ -196,16 +301,27 @@ export async function fetchCiGate(
   const hit = cache.get(commit);
   if (hit && hit.expiresAt > t) return observationFromEntry(hit, t);
 
+  return beginRefresh(commit, env, fetchFn, now).promise;
+}
+
+function beginRefresh(
+  commit: string,
+  env: Record<string, string | undefined>,
+  fetchFn: typeof fetch,
+  now: () => number,
+): Flight {
   const existing = inflight.get(commit);
   if (existing) return existing;
-
-  const promise = refreshCiGate(commit, env, fetchFn, now);
-  inflight.set(commit, promise);
-  try {
-    return await promise;
-  } finally {
-    if (inflight.get(commit) === promise) inflight.delete(commit);
-  }
+  const startedAt = now();
+  const promise = refreshCiGate(commit, env, fetchFn, now).finally(() => {
+    if (inflight.get(commit)?.promise === promise) inflight.delete(commit);
+  });
+  // The page returns before this settles. A rejection must not become
+  // an unhandled rejection. Awaiters still see the original failure.
+  void promise.catch(() => {});
+  const flight: Flight = { promise, startedAt };
+  inflight.set(commit, flight);
+  return flight;
 }
 
 async function refreshCiGate(
@@ -214,9 +330,13 @@ async function refreshCiGate(
   fetchFn: typeof fetch,
   now: () => number,
 ): Promise<CiGateObservation> {
+  const myEpoch = epoch;
   const t = now();
   const prev = cache.get(commit);
   const outcome = await lookupCiGate(commit, env, fetchFn);
+  if (myEpoch !== epoch) {
+    return { result: "unknown", stale: false, ageMs: null };
+  }
 
   if (outcome.kind === "error") {
     const kept = prev?.lastGood;
@@ -277,7 +397,11 @@ async function lookupCiGate(
   if (token) headers.Authorization = `Bearer ${token}`;
 
   try {
-    const url = `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(commit)}/check-runs?check_name=ci-gate&filter=latest&per_page=5`;
+    const origin = (env.CI_GATE_API_ORIGIN ?? "https://api.github.com").replace(
+      /\/$/,
+      "",
+    );
+    const url = `${origin}/repos/${repo}/commits/${encodeURIComponent(commit)}/check-runs?check_name=ci-gate&filter=latest&per_page=5`;
     const res = await fetchFn(url, {
       headers,
       cache: "no-store",

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CI_GATE_CACHE_TTL_MS,
+  CI_GATE_COLD_WAIT_MS,
   CI_GATE_ERROR_TTL_MS,
   ciGateForRequest,
+  ciGateRefresh,
   clearCiGateCache,
   fetchCiGate,
   formatCiGateLabel,
@@ -128,7 +130,7 @@ describe("ci-gate server cache", () => {
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
 
-  it("after the TTL, a successful refresh is served fresh", async () => {
+  it("after the TTL, the stale observation is served without waiting on refresh", async () => {
     let now = 1_000_000;
     const clock = () => now;
     await fetchCiGate("page", {}, passFetch(), clock);
@@ -140,14 +142,16 @@ describe("ci-gate server cache", () => {
           release = resolve;
         }),
     );
-    let settled = false;
-    const pending = ciGateForRequest("page", {}, hung, clock).then((gate) => {
-      settled = true;
-      return gate;
-    });
-    await vi.waitFor(() => expect(hung).toHaveBeenCalledOnce());
-    // The old observation is past the TTL. Do not answer until this refresh lands.
-    expect(settled).toBe(false);
+    const started = performance.now();
+    const gate = await ciGateForRequest("page", {}, hung, clock);
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(hung).toHaveBeenCalledOnce();
+    expect(gate).toMatchObject({ result: "pass", stale: true });
+    expect(gate.ageMs).toBe(CI_GATE_CACHE_TTL_MS + 1);
+    expect(formatCiGateLabel(gate)).toBe(
+      `pass (stale ${Math.round((CI_GATE_CACHE_TTL_MS + 1) / 1000)}s)`,
+    );
+
     release(
       Response.json({
         check_runs: [
@@ -155,9 +159,11 @@ describe("ci-gate server cache", () => {
         ],
       }),
     );
-    const gate = await pending;
-    expect(gate).toMatchObject({ result: "pass", stale: false, ageMs: 0 });
-    expect(formatCiGateLabel(gate)).toBe("pass");
+    await ciGateRefresh("page");
+    const fresh = await ciGateForRequest("page", {}, hung, clock);
+    expect(fresh).toMatchObject({ result: "pass", stale: false, ageMs: 0 });
+    expect(formatCiGateLabel(fresh)).toBe("pass");
+    expect(hung).toHaveBeenCalledOnce();
   });
 
   it("after the TTL, a failed refresh stays stale with the real age", async () => {
@@ -180,7 +186,7 @@ describe("ci-gate server cache", () => {
     expect(down).toHaveBeenCalledOnce();
   });
 
-  it("concurrent reads past the TTL share one refresh and all come back fresh", async () => {
+  it("concurrent reads past the TTL share one refresh and return the stale value", async () => {
     let now = 1_000_000;
     const clock = () => now;
     await fetchCiGate("share", {}, passFetch(), clock);
@@ -195,7 +201,20 @@ describe("ci-gate server cache", () => {
     const pending = Array.from({ length: 20 }, () =>
       ciGateForRequest("share", {}, fetchFn, clock),
     );
-    await vi.waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(1));
+    const results = await Promise.all(pending);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(
+      results.every(
+        (r) =>
+          r.result === "pass" &&
+          r.stale === true &&
+          r.ageMs === CI_GATE_CACHE_TTL_MS + 1,
+      ),
+    ).toBe(true);
+    expect(formatCiGateLabel(results[0]!)).toBe(
+      `pass (stale ${Math.round((CI_GATE_CACHE_TTL_MS + 1) / 1000)}s)`,
+    );
+
     resolveFetch(
       Response.json({
         check_runs: [
@@ -203,14 +222,10 @@ describe("ci-gate server cache", () => {
         ],
       }),
     );
-    const results = await Promise.all(pending);
-    expect(
-      results.every(
-        (r) => r.result === "pass" && r.stale === false && r.ageMs === 0,
-      ),
-    ).toBe(true);
+    await ciGateRefresh("share");
+    const fresh = await ciGateForRequest("share", {}, fetchFn, clock);
+    expect(fresh).toMatchObject({ result: "pass", stale: false, ageMs: 0 });
     expect(fetchFn).toHaveBeenCalledTimes(1);
-    expect(formatCiGateLabel(results[0]!)).toBe("pass");
   });
 
   it("outage after a pass reports stale=true and pass (stale Ns)", async () => {
@@ -234,9 +249,10 @@ describe("ci-gate server cache", () => {
     const samples = [];
     for (let i = 0; i < 4; i++) {
       samples.push(await ciGateForRequest("outage-sha", {}, fetchFn, clock));
+      await ciGateRefresh("outage-sha");
       now += CI_GATE_ERROR_TTL_MS;
     }
-    await vi.waitFor(() => expect(fetchFn.mock.calls.length).toBeGreaterThan(1));
+    expect(fetchFn.mock.calls.length).toBeGreaterThan(1);
 
     for (const gate of samples) {
       expect(gate.result).toBe("pass");
@@ -337,6 +353,29 @@ describe("ci-gate server cache", () => {
     const fourth = await fetchCiGate("stale", {}, fetchFn, clock);
     expect(fourth).toMatchObject({ result: "pass", stale: true });
     expect(fetchFn).toHaveBeenCalledTimes(3);
+  });
+
+  it("a cold start caps the wait, then says unknown while the lookup is still hung", async () => {
+    const hung = vi.fn(() => new Promise<Response>(() => {}));
+    const started = performance.now();
+    const gate = await ciGateForRequest("cold-hang", {}, hung);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(CI_GATE_COLD_WAIT_MS - 50);
+    expect(elapsed).toBeLessThan(CI_GATE_COLD_WAIT_MS + 400);
+    expect(gate).toMatchObject({
+      result: "unknown",
+      stale: false,
+      ageMs: null,
+    });
+    expect(formatCiGateLabel(gate)).toBe("unknown");
+    expect(hung).toHaveBeenCalledOnce();
+
+    // Still hung: do not wait another second, and do not start a second lookup.
+    const againStarted = performance.now();
+    const again = await ciGateForRequest("cold-hang", {}, hung);
+    expect(performance.now() - againStarted).toBeLessThan(50);
+    expect(again).toMatchObject({ result: "unknown", stale: false, ageMs: null });
+    expect(hung).toHaveBeenCalledOnce();
   });
 
   it("does not cache unknown for the full success TTL", async () => {

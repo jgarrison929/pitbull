@@ -46,7 +46,7 @@ export default function StatusPage() {
   );
 }
 
-async function StatusDetails() {
+export async function StatusDetails() {
   await connection();
   const [deploy, health] = await Promise.all([
     getDeployStatus(),
