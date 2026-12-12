@@ -1,3 +1,5 @@
+import { after } from "next/server";
+
 /** Looks up the GitHub Actions `ci-gate` check for a commit. Public repos need no token. */
 
 export type CiGateResult = "pass" | "fail" | "pending" | "unknown";
@@ -181,11 +183,41 @@ export function rememberCiGate(
 }
 
 /**
+ * Runs `task` only after the current response has finished.
+ *
+ * Starting the GitHub fetch during the render keeps Next's /status stream
+ * open until that fetch settles (about 5s when the upstream hangs). `after`
+ * waits for the response `close` event, then runs the task. Outside a
+ * request (unit tests) there is no response to detach from, so the task
+ * starts immediately.
+ */
+function scheduleDetached(task: () => Promise<void>): void {
+  const run = () => {
+    void task().catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[ci-gate] background refresh failed: ${message}`);
+    });
+  };
+  try {
+    after(() => {
+      run();
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.includes("outside a request scope")) {
+      run();
+      return;
+    }
+    console.error(`[ci-gate] background refresh failed: ${message}`);
+  }
+}
+
+/**
  * Page path for /status and /health.
  *
  * A fresh cache entry is returned as-is. Past the TTL, the last observation
- * is returned immediately, marked stale with its real age, and one refresh
- * runs in the background. Callers do not wait on GitHub.
+ * is returned immediately, marked stale with its real age. The refresh is
+ * not started until the response has closed, and only one runs at a time.
  *
  * With no observation yet, the first lookup is awaited for at most
  * {@link CI_GATE_COLD_WAIT_MS}. If it has not landed, the response is
@@ -197,6 +229,7 @@ export async function ciGateForRequest(
   env: Record<string, string | undefined> = process.env,
   fetchFn: typeof fetch = fetch,
   now: () => number = Date.now,
+  onSettled?: (observation: CiGateObservation) => Promise<void> | void,
 ): Promise<CiGateObservation> {
   const override = env.CI_GATE_RESULT?.trim().toLowerCase();
   if (
@@ -211,12 +244,17 @@ export async function ciGateForRequest(
   if (peeked.fresh) return peeked.fresh;
 
   if (peeked.lastGood) {
-    beginRefresh(commit, env, fetchFn, now);
-    return {
+    const stale = {
       result: peeked.lastGood,
       stale: true,
       ageMs: peeked.ageMs,
     };
+    // Do not call fetch, and do not touch its promise, while rendering.
+    scheduleDetached(async () => {
+      const observation = await beginRefresh(commit, env, fetchFn, now).promise;
+      if (onSettled) await onSettled(observation);
+    });
+    return stale;
   }
 
   const flight = beginRefresh(commit, env, fetchFn, now);
@@ -235,7 +273,14 @@ export async function ciGateForRequest(
       flight.promise.then((obs) => ({ kind: "done" as const, obs })),
       timeout.then(() => ({ kind: "timeout" as const })),
     ]);
-    if (outcome.kind === "done") return outcome.obs;
+    if (outcome.kind === "done") {
+      if (onSettled) await onSettled(outcome.obs);
+      return outcome.obs;
+    }
+    scheduleDetached(async () => {
+      const observation = await flight.promise;
+      if (onSettled) await onSettled(observation);
+    });
     return { result: "unknown", stale: false, ageMs: null };
   } finally {
     if (timer) clearTimeout(timer);
@@ -352,7 +397,11 @@ async function lookupCiGate(
   if (token) headers.Authorization = `Bearer ${token}`;
 
   try {
-    const url = `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(commit)}/check-runs?check_name=ci-gate&filter=latest&per_page=5`;
+    const origin = (env.CI_GATE_API_ORIGIN ?? "https://api.github.com").replace(
+      /\/$/,
+      "",
+    );
+    const url = `${origin}/repos/${repo}/commits/${encodeURIComponent(commit)}/check-runs?check_name=ci-gate&filter=latest&per_page=5`;
     const res = await fetchFn(url, {
       headers,
       cache: "no-store",

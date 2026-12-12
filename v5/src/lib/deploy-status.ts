@@ -9,7 +9,6 @@ import {
 import { getBuildInfo, type BuildInfo } from "@/lib/build-info";
 import {
   ciGateForRequest,
-  ciGateRefresh,
   peekCiGate,
   rememberCiGate,
   type CiGatePeek,
@@ -123,13 +122,14 @@ function observedNewer(before: CiGatePeek, after: CiGatePeek): boolean {
 /**
  * ci-gate for a page render, keyed to this deploy's commit SHA.
  * Memory and the app_settings row answer without waiting on GitHub. Past the
- * TTL the last result is served stale, with its real age, and one refresh
- * runs in the background. A cold cache waits at most about a second.
+ * TTL the last result is served stale, with its real age. The refresh starts
+ * after this response has closed, and only one runs at a time. A cold cache
+ * waits at most about a second.
  *
  * A successful refresh is written back so the next process does not keep the
  * previous `updatedAt`. A failed refresh keeps the last result, stays stale,
- * and does not rewrite the row — that would reset the age. The write follows
- * the refresh, so a stale response is not held open for it.
+ * and does not rewrite the row — that would reset the age. The write runs
+ * with the refresh, after the response is finished.
  */
 async function loadCiGate(
   commit: string,
@@ -145,20 +145,18 @@ async function loadCiGate(
     }
   }
   const before = peekCiGate(commit);
-  const gate = await ciGateForRequest(commit, env, fetchFn);
-  if (database) {
-    const persist = async () => {
+  const gate = await ciGateForRequest(
+    commit,
+    env,
+    fetchFn,
+    Date.now,
+    async () => {
+      if (!database) return;
       const after = peekCiGate(commit);
-      if (!observedNewer(before, after) || !after.fresh) return false;
+      if (!observedNewer(before, after) || !after.fresh) return;
       await writeStoredCiGate(database, commit, after.fresh.result);
-      return true;
-    };
-    const wrote = await persist();
-    const flight = ciGateRefresh(commit);
-    if (!wrote && flight) {
-      void flight.then(() => persist()).catch(() => {});
-    }
-  }
+    },
+  );
   return gate;
 }
 
