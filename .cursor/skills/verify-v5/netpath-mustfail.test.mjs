@@ -264,8 +264,19 @@ try {
     const norm = normalizeNavTiming({ responseStart: 1500, responseEnd: 1530, domContentLoadedEventEnd: 1900, loadEventEnd: 2060, ...networkPath });
     assert.deepEqual(norm.networkPath, networkPath);
     assert.equal(normalizeNavTiming({ responseStart: 1, responseEnd: 2, domContentLoadedEventEnd: 3, loadEventEnd: 4 }).networkPath.requestStart, null, "a missing field is null, not 0");
-    assert.deepEqual(normalizeLongTasks({ tasks: [{ duration: 62.4 }, { duration: 90 }] }), { count: 2, totalMs: 152, maxMs: 90 });
+    assert.deepEqual(normalizeLongTasks({ tasks: [{ duration: 62.4 }, { duration: 90 }], beats: [] }), { count: 2, totalMs: 152, maxMs: 90 });
     assert.equal(normalizeLongTasks({ reason: "long-task observer unavailable" }), null);
+    // The heartbeat: a read without its report is unknown, never "no long task".
+    assert.equal(normalizeLongTasks({ tasks: [] }), null, "no heartbeat report -> unknown");
+    assert.deepEqual(normalizeLongTasks({ tasks: [], beats: [] }), { count: 0, totalMs: 0, maxMs: 0 });
+    // Chromium dropped the observer entry: the heartbeat gap still counts as a long task.
+    assert.deepEqual(normalizeLongTasks({ tasks: [], beats: [{ startTime: 60, duration: 121 }] }), { count: 1, totalMs: 121, maxMs: 121 });
+    // Both saw the same task: counted once.
+    assert.deepEqual(normalizeLongTasks({ tasks: [{ startTime: 60, duration: 119 }], beats: [{ startTime: 58, duration: 122 }] }), { count: 1, totalMs: 119, maxMs: 119 });
+    // Different tasks: both counted.
+    assert.deepEqual(normalizeLongTasks({ tasks: [{ startTime: 60, duration: 119 }], beats: [{ startTime: 600, duration: 80 }] }), { count: 2, totalMs: 199, maxMs: 119 });
+    // The heartbeat gap alone blocks the rerun.
+    await noRerun("c-heartbeat", { ...slowNet, longTasks: normalizeLongTasks({ tasks: [], beats: [{ startTime: 60, duration: 121 }] }) }, /long task on the page \(1 task\(s\), max 121 ms\)/);
     lines.push("passes: over-budget rows print edge, network-path fields and long tasks; on-budget rows print none");
   }
 } finally {
