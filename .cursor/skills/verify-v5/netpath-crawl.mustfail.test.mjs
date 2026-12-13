@@ -39,7 +39,9 @@ const ROUTES = {
   "/app/jobs/net-flaky": { hold: (n) => (n === 1 ? HOLD_MS : 0), edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p>" },
   "/app/jobs/net-bad": { hold: () => HOLD_MS, edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p>" },
   "/app/jobs/net-slowedge": { hold: () => HOLD_MS, edgeMs: 400, body: "<p>Cedar Creek. Superintendent notes.</p>" },
-  "/app/jobs/net-longtask": { hold: () => HOLD_MS, edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p><script>var t=Date.now();while(Date.now()-t<120){}<\/script>" },
+  "/app/jobs/net-longtask": { hold: () => HOLD_MS, edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p><script>var t=Date.now();while(Date.now()-t<300){}<\/script>" },
+  // The same 300 ms script, but the page throws away every PerformanceObserver longtask entry: only the heartbeat can see it.
+  "/app/jobs/net-longtask-noobserver": { hold: () => HOLD_MS, edgeMs: 55, body: "<p>Cedar Creek. Superintendent notes.</p><script>window.__pvLongTasks=[];window.__pvLongTasks.push=function(){};var t=Date.now();while(Date.now()-t<300){}<\/script>" },
 };
 const hits = {};
 const server = http.createServer((req, res) => {
@@ -133,7 +135,15 @@ try {
   assert.ok(longTask.longTasks.count >= 1, "the 120 ms script is a long task: " + JSON.stringify(longTask.longTasks));
   assert.ok(failures("/app/jobs/net-longtask").some((f) => /ms > 1500 ms budget/.test(f)));
   assert.ok(logged.some((l) => /^no network-path rerun superintendent@1280 \/app\/jobs\/net-longtask: long task on the page/.test(l)));
-  lines.push("FAILS as expected: /app/jobs/net-longtask (a 120 ms script, no rerun, 1 hit)");
+  lines.push("FAILS as expected: /app/jobs/net-longtask (a 300 ms script, no rerun, 1 hit)");
+
+  const noObserver = row("/app/jobs/net-longtask-noobserver");
+  assert.equal(hits["/app/jobs/net-longtask-noobserver"], 1, "observer entries dropped: the heartbeat alone must block the rerun");
+  assert.equal(noObserver.attempts, undefined);
+  assert.ok(noObserver.longTasks && noObserver.longTasks.count >= 1, "observer entries dropped: the heartbeat must report the long task: " + JSON.stringify(noObserver.longTasks ?? noObserver.longTasksReason));
+  assert.ok(failures("/app/jobs/net-longtask-noobserver").some((f) => /ms > 1500 ms budget/.test(f)));
+  assert.ok(logged.some((l) => /^no network-path rerun superintendent@1280 \/app\/jobs\/net-longtask-noobserver: long task on the page/.test(l)));
+  lines.push("FAILS as expected: /app/jobs/net-longtask-noobserver (observer entries dropped, heartbeat sees the 300 ms script, no rerun, 1 hit)");
 
   // The over-budget row carries the Navigation Timing network-path fields and the edge fields.
   const np = slowEdge.navTiming.networkPath;

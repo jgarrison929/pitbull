@@ -44,17 +44,55 @@ export const LONG_TASK_INIT_SCRIPT = [
   "  } catch (e) {",
   "    window.__pvLongTasksOk = false;",
   "  }",
+  // Second, independent witness: a timer heartbeat. Chromium drops PerformanceObserver longtask (and
+  // long-animation-frame) entries under CPU contention, so a blocked main thread can leave the observer
+  // empty. A heartbeat gap of 50 ms or more is a blocked main thread. Timer callbacks are macrotasks, so
+  // the heartbeat itself never spins the event loop.
+  "  try {",
+  "    window.__pvBeatGaps = [];",
+  "    window.__pvBeats = 0;",
+  "    let last = performance.now();",
+  "    const beat = () => {",
+  "      const now = performance.now();",
+  "      const gap = now - last;",
+  "      last = now;",
+  "      window.__pvBeats += 1;",
+  "      if (gap >= 50) window.__pvBeatGaps.push({ startTime: now - gap, duration: gap });",
+  "      setTimeout(beat, 0);",
+  "    };",
+  "    setTimeout(beat, 0);",
+  "    window.__pvBeatOk = true;",
+  "  } catch (e) {",
+  "    window.__pvBeatOk = false;",
+  "  }",
   "})();",
 ].join("\n");
 
 export function readLongTasksInPage() {
   if (window.__pvLongTasksOk !== true || !Array.isArray(window.__pvLongTasks)) return { reason: "long-task observer unavailable" };
-  return { tasks: window.__pvLongTasks.map((t) => ({ startTime: t.startTime, duration: t.duration })) };
+  // The heartbeat must be running and must have ticked, or "no long task" is not confirmed: unknown, no rerun.
+  if (window.__pvBeatOk !== true || !Array.isArray(window.__pvBeatGaps)) return { reason: "long-task heartbeat unavailable" };
+  if (!(window.__pvBeats >= 2)) return { reason: "long-task heartbeat not confirmed active" };
+  const pick = (t) => ({ startTime: t.startTime, duration: t.duration });
+  return { tasks: window.__pvLongTasks.map(pick), beats: window.__pvBeatGaps.map(pick), beatsSeen: window.__pvBeats };
 }
 
+/**
+ * Long tasks from the PerformanceObserver plus blocked-main-thread gaps from the heartbeat. A task both saw is
+ * counted once: entries overlap when their [startTime, startTime + duration] ranges overlap. Returns null when
+ * the read failed or the heartbeat did not report (an unconfirmed "no long task" is unknown, never zero).
+ */
 export function normalizeLongTasks(raw) {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.tasks)) return null;
-  const durations = raw.tasks.map((t) => Number(t?.duration)).filter((n) => Number.isFinite(n) && n >= 0);
+  if (!Array.isArray(raw.beats)) return null;
+  const clean = (list) => list.map((t) => ({ start: Number(t?.startTime), duration: Number(t?.duration) })).filter((t) => Number.isFinite(t.duration) && t.duration >= 0);
+  const observed = clean(raw.tasks);
+  const merged = observed.slice();
+  for (const beat of clean(raw.beats)) {
+    const dup = Number.isFinite(beat.start) && observed.some((o) => Number.isFinite(o.start) && beat.start < o.start + o.duration && o.start < beat.start + beat.duration);
+    if (!dup) merged.push(beat);
+  }
+  const durations = merged.map((t) => t.duration);
   return {
     count: durations.length,
     totalMs: Math.round(durations.reduce((a, b) => a + b, 0)),
