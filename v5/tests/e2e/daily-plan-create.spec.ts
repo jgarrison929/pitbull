@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 
 async function signIn(page: Page, role: string) {
   await page.goto("/login");
@@ -49,7 +50,7 @@ test.describe("superintendent creates a daily plan", () => {
     await page.goto("/app/jobs/25-031");
     await expect(page.getByTestId("new-plan")).toHaveCount(0);
 
-    const rail = page.getByTestId("assistant-rail");
+    const rail = await openAssistantRail(page);
     const run = await ask(rail, "Plan today on 25-031 for Bridge Crew 2");
     await expect(run).toHaveAttribute("data-action", "dailyPlan.create");
     await expect(run.getByTestId("action-name")).toHaveText(
@@ -155,7 +156,7 @@ test.describe("superintendent creates a daily plan", () => {
   test("assistant creates today's plan then adds 04-210", async ({ page }) => {
     await signIn(page, "superintendent");
     await page.goto("/app/jobs/25-031");
-    const rail = page.getByTestId("assistant-rail");
+    const rail = await openAssistantRail(page);
 
     const created = await ask(
       rail,
