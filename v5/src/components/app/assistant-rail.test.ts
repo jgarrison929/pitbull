@@ -20,7 +20,9 @@ describe("desktop assistant rail chrome", () => {
     expect(rail).toMatch(/data-testid="assistant-rail-toggle"/);
     expect(rail).toMatch(/id="assistant-rail-slot"/);
     expect(rail).toMatch(/hidden=\{!shown\}/);
+    expect(rail).toMatch(/defaultOpen/);
     expect(shell).toMatch(/AssistantRailToggle/);
+    expect(shell).toMatch(/assistantRailDefaultOpen/);
     expect(shell).not.toMatch(/Sparkles/);
     expect(panel).not.toMatch(/Sparkles/);
   });

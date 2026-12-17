@@ -56,13 +56,16 @@ export function AppShell({
   children,
   rail,
   nav = navItems,
+  assistantRailDefaultOpen = false,
 }: {
   children: React.ReactNode;
   rail?: React.ReactNode;
   nav?: typeof navItems;
+  /** verify-v5 skill smoke only — see `assistantRailDefaultOpen()`. */
+  assistantRailDefaultOpen?: boolean;
 }) {
   return (
-    <AssistantRailProvider>
+    <AssistantRailProvider defaultOpen={assistantRailDefaultOpen}>
     <div className="flex min-h-svh w-full max-w-full overflow-x-hidden bg-background">
       <aside className="sticky top-0 hidden min-h-svh w-14 shrink-0 flex-col items-center gap-1 self-stretch bg-chrome py-3 md:flex">
         <Brand className="mb-3" />

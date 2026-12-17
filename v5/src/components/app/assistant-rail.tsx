@@ -29,10 +29,21 @@ function useAssistantRail() {
   return ctx;
 }
 
-/** Desktop rail starts closed. `/app/assistant` opens it so that route still shows the log. */
-export function AssistantRailProvider({ children }: { children: ReactNode }) {
+/**
+ * Desktop rail starts closed for demos. `/app/assistant` opens it so that route
+ * still shows the log. `defaultOpen` is only for verify-v5 skill smoke
+ * (`V5_VERIFY_ASSISTANT_RAIL=open`) so asks can hit `assistant-rail` without a
+ * toggle click — e2e and live demos leave it unset.
+ */
+export function AssistantRailProvider({
+  children,
+  defaultOpen = false,
+}: {
+  children: ReactNode;
+  defaultOpen?: boolean;
+}) {
   const pathname = usePathname();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const shown = open || pathname === "/app/assistant";
   const toggle = useCallback(() => setOpen((value) => !value), []);
   const value = useMemo(() => ({ shown, toggle }), [shown, toggle]);
