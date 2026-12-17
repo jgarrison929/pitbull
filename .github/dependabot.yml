@@ -4,8 +4,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/v5"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "daily"
     open-pull-requests-limit: 8
     labels: ["dependencies"]
     commit-message:
@@ -22,9 +21,20 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "daily"
     open-pull-requests-limit: 4
     labels: ["dependencies"]
     commit-message:
       prefix: "ci"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    labels: ["dependencies"]
+
+  - package-ecosystem: "docker"
+    directory: "/.cursor/skills/verify-v5"
+    schedule:
+      interval: "daily"
+    labels: ["dependencies"]
