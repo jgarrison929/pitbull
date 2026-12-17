@@ -108,7 +108,8 @@ if (args.db) {
     console.error("job-confirm must-fail: harness error: --db needs a postgres DATABASE_URL");
     process.exit(2);
   }
-  sql = require("postgres")(p.connectionString, { max: 1, onnotice: () => {} });
+  // postgres.js v4 is ESM-only; Node require returns { default } (v3 exported the fn).
+  sql = require("postgres").default(p.connectionString, { max: 1, onnotice: () => {} });
 }
 
 /** Total change count from /changes ("N changes" / "No changes yet"); null when unreadable. */
