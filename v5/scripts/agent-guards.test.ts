@@ -53,4 +53,13 @@ describe("agent guards", () => {
   it("a clean merge-tree oid is not a snapshot conflict", () => {
     expect(snapshotConflictFailures("abcdef\n")).toEqual([]);
   });
+
+  it("allows an empty-journal length check", () => {
+    expect(
+      journalPinFailures(
+        "if (!Array.isArray(entries) || entries.length === 0) return;\n",
+        "verify.mjs",
+      ),
+    ).toEqual([]);
+  });
 });

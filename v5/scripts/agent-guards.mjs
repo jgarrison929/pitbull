@@ -87,7 +87,9 @@ export function journalPinFailures(source, file = "") {
   if (!mentionsJournal(source, file)) return [];
   const failures = [];
   const text = String(source);
-  const lengthPin = /entries\.length\s*,\s*\d+\b|entries\.length\s*===?\s*\d+\b|entries\.length\s*!==?\s*\d+\b|entries\.length\)\s*\.to(?:Be|Equal|StrictEqual)\(\s*\d+\b/g;
+  // Positive counts only. `entries.length === 0` is an empty-journal guard, not a pin.
+  const lengthPin =
+    /entries\.length\s*,\s*[1-9]\d*\b|entries\.length\s*===?\s*[1-9]\d*\b|entries\.length\s*!==?\s*[1-9]\d*\b|entries\.length\)\s*\.to(?:Be|Equal|StrictEqual)\(\s*[1-9]\d*\b/g;
   for (const match of text.matchAll(lengthPin)) {
     failures.push(
       `${label(file)}journal length is pinned (${match[0].replace(/\s+/g, " ")}). Assert this migration's idx, when, and prevId. A later migration must still pass.`,
@@ -378,6 +380,13 @@ export function proveFixtures() {
     "applied-migrations.ts",
   );
   if (loop.length > 0) problems.push(`prove: a journal length loop was rejected: ${loop.join(" ")}`);
+  const emptyOk = journalPinFailures(
+    "if (!Array.isArray(entries) || entries.length === 0) throw new Error('empty journal');\n",
+    "verify.mjs",
+  );
+  if (emptyOk.length > 0) {
+    problems.push(`prove: empty-journal length check was rejected: ${emptyOk.join(" ")}`);
+  }
 
   for (const name of ["harness-3650d64.txt", "harness-615e0bf.txt"]) {
     const failures = reject(name, harnessTimeoutFailures(readFixture(name), name));
