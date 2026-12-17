@@ -19,7 +19,9 @@ describe("desktop assistant rail chrome", () => {
   it("opens from a stable nav toggle and keeps the rail mounted", () => {
     expect(rail).toMatch(/data-testid="assistant-rail-toggle"/);
     expect(rail).toMatch(/id="assistant-rail-slot"/);
-    expect(rail).toMatch(/hidden=\{!shown\}/);
+    expect(rail).toMatch(/aria-hidden=\{!shown\}/);
+    expect(rail).toMatch(/flex max-lg:hidden/);
+    expect(rail).not.toMatch(/[^-\w]hidden=\{!shown\}/);
     expect(rail).toMatch(/defaultOpen/);
     expect(shell).toMatch(/AssistantRailToggle/);
     expect(shell).toMatch(/assistantRailDefaultOpen/);

@@ -79,16 +79,17 @@ export function AssistantRailToggle({ className }: { className?: string }) {
 /**
  * Keeps the rail mounted while closed so `assistant-rail` stays in the tree.
  * Hidden until the nav toggle opens it, or until `/app/assistant`.
+ * CSS-only hide (no HTML `hidden`) so `flex` is not fighting UA `[hidden]`.
  */
 export function AssistantRailSlot({ children }: { children: ReactNode }) {
   const { shown } = useAssistantRail();
   return (
     <aside
       id="assistant-rail-slot"
-      hidden={!shown}
+      aria-hidden={!shown}
       className={cn(
         "sticky top-0 min-h-svh w-[22rem] shrink-0 flex-col self-stretch border-l bg-card",
-        shown ? "hidden lg:flex" : "hidden",
+        shown ? "flex max-lg:hidden" : "hidden",
       )}
     >
       {children}
