@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { confirmDialog } from "./confirm-dialog";
+import { openAssistantRail } from "./assistant-rail";
 import { SEED_ACTIVE_JOB_COUNT } from "../../src/seed";
 
 /** Seeded Cedar working plan (tomorrow under V5_SEED_NOW=2026-10-20). */
@@ -18,7 +19,7 @@ function workingPlan(page: Page) {
 }
 
 async function ask(page: Page, prompt: string) {
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   const before = await rail.getByTestId("action-run").count();
   await rail.getByTestId("assistant-input").fill(prompt);
@@ -106,8 +107,7 @@ test("mixed-unit approve lists CY, DAY, and LB separately", async ({
   await page.goto("/app/jobs/25-031");
   await confirmDialog(page, workingPlan(page).getByTestId("approve-report"));
   await expect(workingPlan(page)).toHaveAttribute("data-status", "approved");
-  const run = page
-    .getByTestId("assistant-rail")
+  const run = (await openAssistantRail(page))
     .getByTestId("action-run")
     .last();
   await expect(run).toHaveAttribute("data-action", "dailyPlan.approve");

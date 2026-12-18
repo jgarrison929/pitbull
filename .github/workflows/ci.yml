@@ -97,6 +97,9 @@ jobs:
       LAST_VERIFY_AT: "2026-10-20T17:00:00.000Z"
       # Throwaway token so verify.mjs exercises POST /api/verify/stamp against the local build.
       VERIFY_TOKEN: "ci-verify-v5-skill-smoke"
+      # Desktop rail is closed by default in the product; skill smoke still asks inside
+      # assistant-rail without clicking assistant-rail-toggle. Open only for this job.
+      V5_VERIFY_ASSISTANT_RAIL: open
 
     steps:
       - uses: actions/checkout@v7

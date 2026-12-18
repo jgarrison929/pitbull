@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 
 /** Keep in sync with SEED_*_RUNS in src/seed/history.ts. */
 const SEED_FOREMAN_RUNS = 2;
@@ -14,7 +15,7 @@ const pourLine = (page: Page) =>
   page.locator('[data-testid="plan-line"][data-code="04-210"]');
 
 async function ask(page: Page, prompt: string) {
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   const before = await rail.getByTestId("action-run").count();
   await rail.getByTestId("assistant-input").fill(prompt);
@@ -38,8 +39,7 @@ test("Joshua's steps on screen: foreman changes the pour from 60 to 80 man-hours
   await expect(pourLine(page)).toContainText("8 workers × 10 h");
   await page.reload();
   await expect(pourLine(page).getByTestId("line-mh")).toHaveText("80");
-  const run = page
-    .getByTestId("assistant-rail")
+  const run = (await openAssistantRail(page))
     .getByTestId("action-run")
     .last();
   await expect(run).toHaveAttribute("data-action", "dailyPlan.updateLine");
@@ -185,7 +185,7 @@ test("a foreman's line edit is in the job's changes for the PM, not in the PM's 
   await signIn(page, "foreman");
   await ask(page, "Change the pour to 80 man-hours");
   await signIn(page, "pm");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   // PM chat has the seeded locks and CO-001, never the foreman's pour edit.
   await expect(rail.getByTestId("action-run")).toHaveCount(SEED_PM_RUNS);
