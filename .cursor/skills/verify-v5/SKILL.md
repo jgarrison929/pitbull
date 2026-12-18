@@ -352,7 +352,7 @@ Must-fail cases live in `checks.test.mjs`, which uses a fake `gh` and a fake fet
 
 ## Docker (visual and date runs)
 
-`Dockerfile` pins `mcr.microsoft.com/playwright:v1.64.1-noble` by tag and digest (matches `@playwright/test` in `v5/package-lock.json`; `checks.test.mjs` fails when they drift) and adds `fonts-dejavu-core` (the CI runner's fallback font) and `faketime`. Build and run commands are in the file header.
+`Dockerfile` pins `mcr.microsoft.com/playwright:v1.66.0-noble` by tag and digest (matches `@playwright/test` in `v5/package-lock.json`; `checks.test.mjs` fails when they drift) and adds `fonts-dejavu-core` (the CI runner's fallback font) and `faketime`. Build and run commands are in the file header.
 
 ## Evidence
 
