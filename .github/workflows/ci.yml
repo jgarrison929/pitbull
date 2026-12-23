@@ -65,8 +65,8 @@ jobs:
     # review round 2 adds the d-5 flow must-fail (~2 min) and the 390 super-approve journey fixtures, so 25m.
     timeout-minutes: 25
     container:
-      # Same tag+digest as .cursor/skills/verify-v5/Dockerfile (matches lockfile @playwright/test 1.64.1).
-      image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:47b510dd9230bf0b9bfc9b20102241e577ea7a99334ab4c3ca19f19770e9b8ea
+      # Same tag+digest as .cursor/skills/verify-v5/Dockerfile (matches lockfile @playwright/test 1.66.1).
+      image: mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
       options: --ipc=host
 
     services:
@@ -175,8 +175,8 @@ jobs:
     # netpath-crawl.mustfail.test.mjs adds ~10 s of Chromium (5 loads, 2 of them held 1.4 s).
     timeout-minutes: 17
     container:
-      # Same tag+digest as .cursor/skills/verify-v5/Dockerfile (matches lockfile @playwright/test 1.64.1).
-      image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:47b510dd9230bf0b9bfc9b20102241e577ea7a99334ab4c3ca19f19770e9b8ea
+      # Same tag+digest as .cursor/skills/verify-v5/Dockerfile (matches lockfile @playwright/test 1.66.1).
+      image: mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
       options: --ipc=host
 
     steps:
