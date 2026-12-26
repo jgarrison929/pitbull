@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 
 /** Keep in sync with SEED_*_RUNS in src/seed/history.ts. */
 const SEED_FOREMAN_RUNS = 2;
@@ -21,11 +22,23 @@ async function ask(scope: ReturnType<Page["getByTestId"]>, prompt: string) {
   return scope.getByTestId("action-run").last();
 }
 
-test("the rail answers by running a typed action and shows which one", async ({
+test("the desktop assistant rail starts closed and opens from the nav", async ({
   page,
 }) => {
   await signIn(page, "pm");
   const rail = page.getByTestId("assistant-rail");
+  await expect(rail).toBeHidden();
+  await expect(page.getByTestId("assistant-rail-toggle")).toBeVisible();
+  await openAssistantRail(page);
+  await expect(rail).toBeVisible();
+  await expect(page.getByTestId("portfolio-table")).toBeVisible();
+});
+
+test("the rail answers by running a typed action and shows which one", async ({
+  page,
+}) => {
+  await signIn(page, "pm");
+  const rail = await openAssistantRail(page);
   const run = await ask(rail, "Why is Cedar Creek over budget?");
   await expect(run).toHaveAttribute("data-action", "job.costVariance");
   await expect(run.getByTestId("action-name")).toHaveText(
@@ -40,7 +53,7 @@ test("a foreman submits tomorrow's plan from the rail, the screen agrees, reset 
   page,
 }) => {
   await signIn(page, "foreman");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   const run = await ask(rail, "Submit tomorrow's plan");
   await expect(run).toHaveAttribute("data-action", "dailyPlan.submit");
   await expect(run.getByTestId("action-summary")).toContainText(
@@ -61,9 +74,10 @@ test("a foreman submits tomorrow's plan from the rail, the screen agrees, reset 
   await page.getByRole("button", { name: "Reset demo" }).click();
   await expect(page).toHaveURL(/reset=1/);
   // Reset clears visitor runs then re-seeds history (foreman's plan note).
-  await expect(
-    page.getByTestId("assistant-rail").getByTestId("action-run"),
-  ).toHaveCount(SEED_FOREMAN_RUNS);
+  const railAfterReset = await openAssistantRail(page);
+  await expect(railAfterReset.getByTestId("action-run")).toHaveCount(
+    SEED_FOREMAN_RUNS,
+  );
   await page.goto("/app/jobs/25-031");
   await expect(page.getByTestId("plan-card")).toHaveAttribute(
     "data-status",
@@ -76,7 +90,7 @@ test("roles are enforced inside the action, and the refusal is logged", async ({
 }) => {
   await signIn(page, "executive");
   const run = await ask(
-    page.getByTestId("assistant-rail"),
+    await openAssistantRail(page),
     "Submit the plan for Cedar Creek",
   );
   await expect(run.getByTestId("action-summary")).toContainText(
@@ -94,7 +108,7 @@ test("superintendent rail has seeded history after login and reset", async ({
   page,
 }) => {
   await signIn(page, "superintendent");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   // Not the empty-rail copy — seed wrote real runs for Ray.
   await expect(
@@ -132,6 +146,7 @@ test("superintendent rail has seeded history after login and reset", async ({
   ).toHaveCount(1);
 
   await page.goto("/app/jobs/25-031");
+  await openAssistantRail(page);
   await expect(rail.getByTestId("action-run")).toHaveCount(
     SEED_SUPERINTENDENT_RUNS,
   );
@@ -142,13 +157,14 @@ test("superintendent rail has seeded history after login and reset", async ({
   await page.getByTestId("user-menu").click();
   await page.getByRole("button", { name: "Reset demo" }).click();
   await expect(page).toHaveURL(/reset=1/);
+  const railAfterReset = await openAssistantRail(page);
+  await expect(railAfterReset.getByTestId("action-run")).toHaveCount(
+    SEED_SUPERINTENDENT_RUNS,
+  );
   await expect(
-    page.getByTestId("assistant-rail").getByTestId("action-run"),
-  ).toHaveCount(SEED_SUPERINTENDENT_RUNS);
-  await expect(
-    page
-      .getByTestId("assistant-rail")
-      .getByText(/Ask about cost, schedule or tomorrow's crew plan/),
+    railAfterReset.getByText(
+      /Ask about cost, schedule or tomorrow's crew plan/,
+    ),
   ).toHaveCount(0);
 });
 
@@ -162,8 +178,7 @@ test("the on-screen Submit button runs the same action and lands in the transcri
     "data-status",
     "issued",
   );
-  const run = page
-    .getByTestId("assistant-rail")
+  const run = (await openAssistantRail(page))
     .getByTestId("action-run")
     .last();
   await expect(run).toHaveAttribute("data-action", "dailyPlan.submit");
@@ -172,7 +187,7 @@ test("the on-screen Submit button runs the same action and lands in the transcri
 
 test("requests it can't map get examples, not a guess", async ({ page }) => {
   await signIn(page, "pm");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("action-run")).toHaveCount(SEED_PM_RUNS);
   await rail.getByTestId("assistant-input").fill("order pizza for lunch");
   await rail.getByRole("button", { name: "Send" }).click();
@@ -251,7 +266,7 @@ for (const role of ["executive", "pm", "superintendent", "foreman"]) {
 
 test("PM percent by cost code or job name + description", async ({ page }) => {
   await signIn(page, "pm");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
 
   // Cost code alone must not be read as a job number.
   const byCode = await ask(
@@ -280,7 +295,7 @@ test("milestone by name on a named job, not every mobilization match", async ({
   page,
 }) => {
   await signIn(page, "pm");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
 
   const reopen = await ask(
     rail,
@@ -320,7 +335,7 @@ test("Plan today/tomorrow on an unknown job refuses create — never show-crew c
   for (const role of roles) {
     await signIn(page, role);
     await page.goto("/app/jobs/25-031");
-    const rail = page.getByTestId("assistant-rail");
+    const rail = await openAssistantRail(page);
     for (const prompt of prompts) {
       const run = await ask(rail, prompt);
       await expect(run).toHaveAttribute("data-action", "dailyPlan.create");
@@ -342,7 +357,7 @@ test("a job number that isn't in the sandbox is refused, not swapped for another
 }) => {
   await signIn(page, "foreman");
   const run = await ask(
-    page.getByTestId("assistant-rail"),
+    await openAssistantRail(page),
     "Submit the plan for 99-999",
   );
   await expect(run.getByTestId("action-summary")).toHaveText(
@@ -354,14 +369,22 @@ test("a job number that isn't in the sandbox is refused, not swapped for another
 
   // The Submit button posts the job number; a forged one is refused the same way.
   await page.goto("/app/jobs/25-031");
-  const submitForm = page.locator("form").filter({ has: page.getByTestId("submit-plan") });
-  await submitForm
-    .locator('input[name="job"]')
-    .evaluate((el) => ((el as HTMLInputElement).value = "99-999"));
+  await expect(page.getByTestId("submit-plan")).toBeVisible();
+  const submitForm = page
+    .locator("form")
+    .filter({ has: page.getByTestId("submit-plan") });
+  const jobInput = submitForm.locator('input[name="job"]');
+  await jobInput.evaluate((el) => {
+    (el as HTMLInputElement).value = "99-999";
+  });
+  await expect(jobInput).toHaveValue("99-999");
+  const railBefore = await page.getByTestId("action-run").count();
   await page.getByTestId("submit-plan").click();
-  await expect(
-    page.getByTestId("assistant-rail").getByTestId("action-run").last(),
-  ).toContainText("There is no job 99-999");
+  const rail = await openAssistantRail(page);
+  await expect(rail.getByTestId("action-run")).toHaveCount(railBefore + 1);
+  await expect(rail.getByTestId("action-run").last()).toContainText(
+    "There is no job 99-999",
+  );
   await expect(page.getByTestId("plan-card")).toHaveAttribute(
     "data-status",
     "draft",
@@ -373,7 +396,7 @@ test("refused runs get a refusal chip, never success wording", async ({
 }) => {
   await signIn(page, "superintendent");
   const lock = await ask(
-    page.getByTestId("assistant-rail"),
+    await openAssistantRail(page),
     "Lock Period 2 on 25-031",
   );
   await expect(lock).toHaveAttribute("data-action", "progressClaim.lock");
@@ -390,17 +413,19 @@ test("each role has its own conversation; the job page keeps everyone's changes"
   page,
 }) => {
   await signIn(page, "foreman");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await ask(rail, "Submit tomorrow's plan");
 
   // A new role starts its own conversation (PM seed history only — no foreman submit).
   await signIn(page, "pm");
+  await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   await expect(rail.getByTestId("action-run")).toHaveCount(SEED_PM_RUNS);
   await expect(
     rail.getByTestId("action-run").filter({ hasText: "Submit tomorrow's plan" }),
   ).toHaveCount(0);
   await page.reload();
+  await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   await expect(rail.getByTestId("action-run")).toHaveCount(SEED_PM_RUNS);
   await expect(
@@ -415,6 +440,7 @@ test("each role has its own conversation; the job page keeps everyone's changes"
   );
 
   await signIn(page, "foreman");
+  await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   await expect(rail.getByTestId("action-run")).toHaveCount(
     SEED_FOREMAN_RUNS + 1,

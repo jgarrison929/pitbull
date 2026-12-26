@@ -10,7 +10,7 @@ import {
   useSyncExternalStore,
   type FormEvent,
 } from "react";
-import { ArrowUp, Mic, Sparkles } from "lucide-react";
+import { ArrowUp, MessageSquare, Mic } from "lucide-react";
 import { ask, type AskState } from "@/app/app/assistant/actions";
 import { LocalTime } from "@/components/app/local-time";
 import { actionRailLabel } from "@/lib/assistant/labels";
@@ -143,7 +143,7 @@ export function AssistantPanel({
           phone ? "text-body" : "text-sm",
         )}
       >
-        <Sparkles className="size-4 text-brand" /> Assistant
+        <MessageSquare className="size-4 text-muted-foreground" /> Assistant
         <span
           data-text="label"
           className={cn(
@@ -171,7 +171,7 @@ export function AssistantPanel({
       <ol
         ref={listRef}
         className={cn(
-          "flex min-h-0 flex-1 flex-col gap-4 p-4",
+          "flex min-h-0 flex-1 flex-col gap-2 p-3",
           variant === "rail" && "overflow-y-auto",
           compact && !showAll && "max-h-72 overflow-y-auto",
         )}
@@ -190,25 +190,28 @@ export function AssistantPanel({
           </li>
         )}
         {visibleRuns.map((r) => (
-          <li key={r.id} data-testid="assistant-message">
+          <li
+            key={r.id}
+            data-testid="assistant-message"
+            className="border-b border-border pb-2 last:border-b-0 last:pb-0"
+          >
             <div
-              className="flex flex-col gap-1.5"
+              className="flex flex-col gap-1"
               data-testid="action-run"
               data-action={r.action}
             >
-            <div
+            <p
               className={cn(
-                "ml-6 self-end rounded-2xl rounded-br-sm bg-foreground px-3 py-2 text-background",
-                phone ? "text-body" : "text-sm",
+                "text-muted-foreground",
+                phone ? "text-label" : "text-xs",
               )}
             >
               {r.prompt}
-            </div>
+            </p>
             <div
               className={cn(
-                "mr-6 rounded-2xl rounded-bl-sm border bg-background px-3 py-2",
                 phone ? "text-body" : "text-sm",
-                // The Open link's ::after covers this card. Controls inside
+                // The Open link's ::after covers this row. Controls inside
                 // stay above that layer so they keep their own clicks.
                 r.args.href &&
                   "relative has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring [&_button]:relative [&_button]:z-10 [&_input]:relative [&_input]:z-10 [&_select]:relative [&_select]:z-10 [&_textarea]:relative [&_textarea]:z-10",
@@ -308,7 +311,7 @@ export function AssistantPanel({
             disabled={pending}
             data-text="label"
             className={cn(
-              "rounded-full border text-muted-foreground hover:bg-muted",
+              "rounded-md border text-muted-foreground hover:bg-muted",
               phone
                 ? "max-w-full min-h-11 min-w-11 whitespace-normal break-words px-3 py-2 text-left text-label"
                 : "shrink-0 px-2.5 py-1 text-xs",
@@ -339,7 +342,7 @@ export function AssistantPanel({
           autoComplete="off"
           placeholder={listening ? "Listening…" : "Ask or tell me what to do"}
           className={cn(
-            "min-w-0 flex-1 rounded-full border bg-background px-3.5 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            "min-w-0 flex-1 rounded-md border bg-background px-3 py-2 outline-none focus-visible:ring-2 focus-visible:ring-ring",
             phone ? "text-body" : "text-sm",
           )}
           data-testid="assistant-input"
@@ -353,7 +356,7 @@ export function AssistantPanel({
             aria-pressed={listening}
             disabled={!canSpeak}
             className={cn(
-              "grid place-items-center rounded-full border disabled:opacity-50",
+              "grid place-items-center rounded-md border disabled:opacity-50",
               phone ? "size-11" : "size-9",
               listening && "bg-negative text-chrome-emphasis",
             )}
@@ -366,7 +369,7 @@ export function AssistantPanel({
           aria-label="Send"
           disabled={pending}
           className={cn(
-            "grid place-items-center rounded-full bg-primary text-primary-foreground disabled:opacity-50",
+            "grid place-items-center rounded-md bg-primary text-primary-foreground disabled:opacity-50",
             phone ? "size-11" : "size-9",
           )}
         >

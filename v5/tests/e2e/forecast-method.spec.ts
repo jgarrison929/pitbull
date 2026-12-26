@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 
 async function signIn(page: Page, role: string) {
   await page.goto("/login");
@@ -7,7 +8,7 @@ async function signIn(page: Page, role: string) {
 }
 
 async function ask(page: Page, prompt: string) {
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   const before = await rail.getByTestId("action-run").count();
   await rail.getByTestId("assistant-input").fill(prompt);
