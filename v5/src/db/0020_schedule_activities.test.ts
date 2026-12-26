@@ -97,7 +97,7 @@ describe("migration 0020_schedule_activities", () => {
     expect(tags).toContain("0018_daily_plan_events");
     expect(tags).toContain("0019_crews_contract");
     expect(tags).toContain("0020_schedule_activities");
-    expect(tags.at(-1)).toBe("0021_action_runs_job_idx");
+    expect(tags).toContain("0021_action_runs_job_idx");
     const jobFeed = entries.find((e) => e.tag === "0021_action_runs_job_idx")!;
     expect(jobFeed.idx).toBe(21);
     expect(jobFeed.when).toBeGreaterThan(1793030000000);
@@ -115,6 +115,23 @@ describe("migration 0020_schedule_activities", () => {
 
     // Position + prevId (not when alone).
     expect(snapshot0020.prevId).toBe(snapshot0019.id);
+    expect(
+      schedule0020JournalClaim({
+        entries,
+        prevId: snapshot0020.prevId,
+        predecessorSnapshotId: snapshot0019.id,
+      }),
+    ).toBe(true);
+  });
+
+  it("N9: a later migration after 0020 still satisfies the 0020 claim", () => {
+    const entries = [
+      ...loadMigrationJournal(),
+      { tag: "0022_future_slice", when: 1793050000000, idx: 22 },
+    ];
+    expect(entries.map((e) => e.tag).indexOf("0020_schedule_activities")).toBeGreaterThan(
+      entries.map((e) => e.tag).indexOf("0019_crews_contract"),
+    );
     expect(
       schedule0020JournalClaim({
         entries,
