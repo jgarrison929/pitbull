@@ -149,7 +149,7 @@ Repoint runbook for staging `pitbull-web` (done 2026-10-18):
 
 1. Database: no manual SQL. The pre-deploy command `npm run db:prepare` runs `db:ensure`, then migrations. It creates the `DATABASE_URL` database (`pcs_v5`) when it is missing and never drops or alters anything. CI runs the same step against a database that does not exist yet.
 2. Service settings: Root Directory `/v5`, no config file. The service settings hold the Railpack builder, `npm run build`, the pre-deploy step, `npm start`, healthcheck `/health` (60 s), and watch pattern `/v5/**`.
-3. Variables: set `DATABASE_URL=postgresql://${{Postgres.PGUSER}}:${{Postgres.PGPASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/pcs_v5`. Remove `RAILWAY_DOCKERFILE_PATH`, `RAILWAY_HEALTHCHECK_PATH` and the legacy `NEXT_PUBLIC_*` variables. Railpack derives Node 24 from `engines`/`.nvmrc` and npm 11 from `packageManager`. Its install step sets `NPM_CONFIG_PRODUCTION=false`, so the build-time dev dependencies (Tailwind, shadcn CSS) are installed. Railway provides `PORT` and `RAILWAY_GIT_COMMIT_SHA`.
+3. Variables: set `DATABASE_URL=postgresql://${{Postgres.PGUSER}}:${{Postgres.PGPASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/pcs_v5`. Remove `RAILWAY_DOCKERFILE_PATH`, `RAILWAY_HEALTHCHECK_PATH` and the legacy `NEXT_PUBLIC_*` variables. Railpack derives Node 26 from `engines`/`.nvmrc` and npm 11 from `packageManager`. Its install step sets `NPM_CONFIG_PRODUCTION=false`, so the build-time dev dependencies (Tailwind, shadcn CSS) are installed. Railway provides `PORT` and `RAILWAY_GIT_COMMIT_SHA`.
 4. Keep "wait for CI" on. Railway waits for every GitHub Actions run on the commit, CodeQL included, and skips the deploy when any run fails (https://docs.railway.com/deployments/github-autodeploys). On 2026-10-18 the #614 and #615 deploys were skipped because Dependabot's esbuild security-update run failed on those commits. drizzle-kit pinned esbuild 0.18 and 0.25, which no update could fix. `v5/package.json` now overrides esbuild to `^0.28.2`, so that run has nothing to fix.
 5. Verify: `node .cursor/skills/verify-v5/verify.mjs --wait 1800`. It passes when `/health` and `/status` show the `origin/main` commit with Database `ok`.
 
@@ -204,7 +204,7 @@ Post-5.0 map toward InEight parity (north star, one module per release, each hel
 
 ## 10. Decisions (locked 2026-10-18)
 
-- Stack: a single Next.js 16 + Postgres + Drizzle app in `v5/` (npm, Node 24 LTS).
+- Stack: a single Next.js 16 + Postgres + Drizzle app in `v5/` (npm, Node 26 LTS).
 - Demo archetype: heavy-civil.
 - Repo: the `v5/` folder on `main`. Legacy tag `legacy-3.8.2-final`.
 - Legacy is frozen. No CI jobs, no Dependabot updates, no fixes. Its source stays in `src/`, `tests/` and `e2e/` until the cutover PR deletes it. Production keeps running 3.8.2 from the `production` branch. Agents don't spend time keeping the old app working.
