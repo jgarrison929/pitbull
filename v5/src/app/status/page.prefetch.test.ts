@@ -14,4 +14,9 @@ describe("status chrome links", () => {
     expect(src).toMatch(/href="\/roadmap"/);
     expect(src).toMatch(/href="\/changelog"/);
   });
+
+  it("links the recent-migrations glance to the full migrations page", () => {
+    expect(src).toMatch(/Most recent migrations/);
+    expect(src).toMatch(/RecentMigrationsGrid/);
+  });
 });
