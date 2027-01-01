@@ -5,7 +5,7 @@ The fresh-start Pitbull app: one Next.js 16 service with Postgres through Drizzl
 ## Run it
 
 ```bash
-nvm use            # Node 24 (see .nvmrc)
+nvm use            # Node 26 (see .nvmrc)
 npm ci
 npm run dev        # http://localhost:3000 redirects to /status
 ```

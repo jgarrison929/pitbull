@@ -76,7 +76,7 @@ Each run signs in as a new visitor, so it gets its own sandbox and never touches
 
 **Remote targets are explicit.** `verify.mjs` refuses any non-localhost `--url` (the staging default included) with exit 2, before any network call, unless `--target staging|production` or `PV_VERIFY_TARGET=staging|production` names the target. Importing `verify.mjs` runs nothing (the run is `main()`, called only when it is the entrypoint). The must-fail tools (`confirm-dialog.mustfail.mjs`, `job-confirm.mustfail.mjs`, `journeys.mustfail.mjs`, `stress-seed.mjs`) are local only: a remote `--url` or a non-local `DATABASE_URL` exits 2. `target-guard.test.mjs` proves all of this under `fixtures/net-block.cjs`, which blocks and records any non-local connection or browser launch.
 
-Prerequisites: Node 24 and `npm ci` in `v5/` (the script loads Playwright from `v5/node_modules`). Install the browser once with `npx playwright install chromium` from `v5/`.
+Prerequisites: Node 26 and `npm ci` in `v5/` (the script loads Playwright from `v5/node_modules`). Install the browser once with `npx playwright install chromium` from `v5/`.
 
 ```sh
 git fetch origin
