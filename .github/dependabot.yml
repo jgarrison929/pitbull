@@ -27,7 +27,9 @@ updates:
     commit-message:
       prefix: "ci"
 
-  - package-ecosystem: "docker"
+  # Root manifest is docker-compose.yml. The docker ecosystem only reads
+  # Dockerfiles and Kubernetes YAML, and the update check fails when neither exists.
+  - package-ecosystem: "docker-compose"
     directory: "/"
     schedule:
       interval: "daily"
