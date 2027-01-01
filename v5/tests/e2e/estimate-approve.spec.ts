@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { confirmDialog } from "./confirm-dialog";
+import { openAssistantRail } from "./assistant-rail";
 
 async function signIn(page: Page, role: string) {
   await page.goto("/login");
@@ -49,7 +50,7 @@ test("PM approves draft estimate; budget matches fixture; second approve refused
   await expect(page.getByTestId("approve-estimate")).toHaveCount(0);
 
   const run = await ask(
-    page.getByTestId("assistant-rail"),
+    await openAssistantRail(page),
     `Approve the estimate on ${DRAFT_JOB}`,
   );
   await expect(run).toHaveAttribute("data-action", "estimate.approve");
@@ -60,7 +61,7 @@ test("PM approves draft estimate; budget matches fixture; second approve refused
 
 test("assistant can approve the Harbor draft estimate", async ({ page }) => {
   await signIn(page, "pm");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   const run = await ask(rail, "Approve the estimate on Harbor Abutment");
   await expect(run).toHaveAttribute("data-action", "estimate.approve");
   await expect(run.getByTestId("action-summary")).toContainText(

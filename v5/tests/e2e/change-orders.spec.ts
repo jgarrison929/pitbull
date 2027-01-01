@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 
 const DELTA = 6_000_000;
 
@@ -12,7 +13,7 @@ async function signIn(page: Page, role: string) {
 }
 
 async function ask(page: Page, prompt: string) {
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   const before = await rail.getByTestId("action-run").count();
   await rail.getByTestId("assistant-input").fill(prompt);
@@ -160,7 +161,7 @@ test("PM approves priced CO-001; budget and EAC rise once", async ({
   await expect(ledger).toHaveAttribute("data-pending-cents", "0");
   await expect(ledger.getByTestId("co-approve")).toHaveCount(0);
 
-  const screenRun = page.getByTestId("assistant-rail").getByTestId("action-run").last();
+  const screenRun = (await openAssistantRail(page)).getByTestId("action-run").last();
   await expect(screenRun).toHaveAttribute("data-action", "changeOrder.approve");
   await expect(page.getByTestId("job-changes").locator("li").first()).toContainText(
     /Approved CO-001/,

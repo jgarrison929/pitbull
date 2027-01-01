@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 
 async function signIn(page: Page, role: string) {
   await page.goto("/login");
@@ -28,7 +29,7 @@ test("clicking an assistant result card body opens its target", async ({
   page,
 }) => {
   await signIn(page, "foreman");
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   const card = rail.getByTestId("action-result").first();
   // The transcript scrolls to the latest entry, so the first card can sit
   // above the rail's scrollport until we bring it into view.
@@ -58,8 +59,7 @@ test("clicking an assistant result card body opens its target", async ({
 
 test("the assistant Open link is a keyboard control", async ({ page }) => {
   await signIn(page, "foreman");
-  const link = page
-    .getByTestId("assistant-rail")
+  const link = (await openAssistantRail(page))
     .getByTestId("action-open")
     .first();
   const href = await link.getAttribute("href");
@@ -75,8 +75,7 @@ test("a control inside the assistant card is not covered by the Open link", asyn
   page,
 }) => {
   await signIn(page, "foreman");
-  const card = page
-    .getByTestId("assistant-rail")
+  const card = (await openAssistantRail(page))
     .getByTestId("action-result")
     .first();
   await card.scrollIntoViewIfNeeded();

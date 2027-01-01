@@ -25,4 +25,10 @@ describe("AppShell chrome links", () => {
     expect(src).toMatch(/href: "\/status"/);
     expect(src).toMatch(/href: "\/changelog"/);
   });
+
+  it("does not use Sparkles in the shell nav", () => {
+    expect(src).not.toMatch(/Sparkles/);
+    expect(src).toMatch(/MessageSquare/);
+    expect(src).toMatch(/assistant-rail-toggle|AssistantRailToggle/);
+  });
 });

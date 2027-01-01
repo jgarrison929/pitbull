@@ -1,6 +1,7 @@
 import path from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { confirmDialog } from "./confirm-dialog";
+import { openAssistantRail } from "./assistant-rail";
 
 async function signIn(page: Page, role: string) {
   await page.goto("/login");
@@ -65,7 +66,7 @@ test("executive cannot import; PM can", async ({ page }) => {
   await expect(page.getByTestId("import-estimate-form")).toHaveCount(0);
 
   const run = await ask(
-    page.getByTestId("assistant-rail"),
+    await openAssistantRail(page),
     "Import the estimate CSV for Harbor Abutment",
   );
   await expect(run).toHaveAttribute("data-action", "estimate.importCsv");

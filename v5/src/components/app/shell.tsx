@@ -4,8 +4,12 @@ import {
   ChevronDown,
   FileText,
   LayoutDashboard,
-  Sparkles,
+  MessageSquare,
 } from "lucide-react";
+import {
+  AssistantRailProvider,
+  AssistantRailToggle,
+} from "@/components/app/assistant-rail";
 import { StatusPill } from "@/components/app/format";
 import { LocalTime } from "@/components/app/local-time";
 import { NavLink } from "@/components/app/nav-link";
@@ -20,7 +24,7 @@ import { resetDemo, signOut } from "@/app/login/actions";
 
 export const navItems = [
   { href: "/app", label: "Portfolio", icon: LayoutDashboard, exact: true },
-  { href: "/app/assistant", label: "Assistant", icon: Sparkles },
+  { href: "/app/assistant", label: "Assistant", icon: MessageSquare },
   { href: "/status", label: "Status", icon: Activity },
   { href: "/changelog", label: "Changelog", icon: FileText },
 ];
@@ -52,29 +56,49 @@ export function AppShell({
   children,
   rail,
   nav = navItems,
+  assistantRailDefaultOpen = false,
 }: {
   children: React.ReactNode;
   rail?: React.ReactNode;
   nav?: typeof navItems;
+  /** verify-v5 skill smoke only — see `assistantRailDefaultOpen()`. */
+  assistantRailDefaultOpen?: boolean;
 }) {
   return (
+    <AssistantRailProvider defaultOpen={assistantRailDefaultOpen}>
     <div className="flex min-h-svh w-full max-w-full overflow-x-hidden bg-background">
       <aside className="sticky top-0 hidden min-h-svh w-14 shrink-0 flex-col items-center gap-1 self-stretch bg-chrome py-3 md:flex">
         <Brand className="mb-3" />
         <nav aria-label="Main" className="flex flex-col gap-1">
-          {nav.map(({ href, label, icon: Icon, exact }) => (
-            <NavLink
-              key={href}
-              href={href}
-              label={label}
-              exact={exact}
-              iconOnly
-              className="grid size-9 place-items-center rounded-md text-chrome-foreground hover:bg-chrome-hover hover:text-chrome-emphasis"
-              activeClassName="bg-chrome-active text-chrome-emphasis"
-            >
-              <Icon className="size-4" />
-            </NavLink>
-          ))}
+          {nav.map(({ href, label, icon: Icon, exact }) =>
+            href === "/app/assistant" ? (
+              <span key={href} className="contents">
+                <NavLink
+                  href={href}
+                  label={label}
+                  exact={exact}
+                  iconOnly
+                  className="grid size-9 place-items-center rounded-md text-chrome-foreground hover:bg-chrome-hover hover:text-chrome-emphasis lg:hidden"
+                  activeClassName="bg-chrome-active text-chrome-emphasis"
+                >
+                  <Icon className="size-4" />
+                </NavLink>
+                <AssistantRailToggle className="hidden size-9 place-items-center rounded-md text-chrome-foreground hover:bg-chrome-hover hover:text-chrome-emphasis lg:grid" />
+              </span>
+            ) : (
+              <NavLink
+                key={href}
+                href={href}
+                label={label}
+                exact={exact}
+                iconOnly
+                className="grid size-9 place-items-center rounded-md text-chrome-foreground hover:bg-chrome-hover hover:text-chrome-emphasis"
+                activeClassName="bg-chrome-active text-chrome-emphasis"
+              >
+                <Icon className="size-4" />
+              </NavLink>
+            ),
+          )}
         </nav>
       </aside>
 
@@ -129,6 +153,7 @@ export function AppShell({
         ))}
       </nav>
     </div>
+    </AssistantRailProvider>
   );
 }
 

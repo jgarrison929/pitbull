@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { openAssistantRail } from "./assistant-rail";
 import { confirmDialog } from "./confirm-dialog";
 import { CREW_LABOR_RATE_CENTS } from "@/lib/crew-rates";
 import { usdCents } from "@/lib/ev";
@@ -139,7 +140,7 @@ test("assistant reports actuals that differ from the plan (pending until approve
   );
   const actualBefore = await actualCents(page);
 
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   await expect(rail.getByTestId("assistant-input")).toBeVisible();
   const before = await rail.getByTestId("action-run").count();
   await rail
@@ -315,7 +316,7 @@ test("assistant updates one line without wiping other lines' last reports", asyn
   await expect(page.getByTestId("report-mh-07-410")).toHaveValue("12");
   await expect(page.getByTestId("report-summary")).toBeVisible();
 
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   // Seed already logged one dailyReport.post (I-5); wait for this Cedar report.
   await expect(
     rail
@@ -360,7 +361,7 @@ test("assistant rejects negative man-hours", async ({ page }) => {
     "issued",
   );
   const actualBefore = await actualCents(page);
-  const rail = page.getByTestId("assistant-rail");
+  const rail = await openAssistantRail(page);
   const before = await rail.getByTestId("action-run").count();
   await rail
     .getByTestId("assistant-input")
