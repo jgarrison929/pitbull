@@ -526,12 +526,30 @@ async function commit(
   return after;
 }
 
-/** Everything the job page and changeOrder.show read. Null when the job is not in this company. */
+export type ListChangeOrdersOpts = {
+  now?: Date;
+  /** Caller already loaded the job row (job page) — skip a redundant select. */
+  job?: JobRow;
+  /** Caller already has leaf OB/CB totals (getJob money.job) — skip the sum query. */
+  ledgerSums?: { original: number; current: number };
+  /** Caller already has last lock (getJob.lockAt) — skip lastLockDate / lock select. */
+  lockAt?: Date | null;
+};
+
+/**
+ * Everything the job page and changeOrder.show read. Null when the job is not
+ * in this company. Pass `opts.job` / `opts.ledgerSums` / `opts.lockAt` from
+ * getJob to cut redundant RTTs under crawl burst (without raising the pool).
+ * Third arg may still be a Date (legacy `now`) for older call sites.
+ */
 export async function listChangeOrders(
   companyId: string,
   jobNumber: string,
-  now = getSeedClock(),
+  opts: ListChangeOrdersOpts | Date = {},
 ): Promise<JobChangeOrders | null> {
+  const normalized: ListChangeOrdersOpts =
+    opts instanceof Date ? { now: opts } : opts;
+  const now = normalized.now ?? getSeedClock();
   const db = requireDb();
   // Every read joins the job by number, so the page does not wait for a job-id
   // query before the orders, lines, and budget rows.
@@ -539,12 +557,26 @@ export async function listChangeOrders(
   const jobIdIn = (
     column: typeof changeOrders.jobId | typeof costItems.jobId | typeof progressClaims.jobId,
   ) => sql`${column} in (select ${jobs.id} from ${jobs} where ${onThisJob})`;
+
+  let reusedJob = normalized.job ?? null;
+  if (
+    reusedJob &&
+    (reusedJob.companyId !== companyId || reusedJob.number !== jobNumber)
+  ) {
+    reusedJob = null;
+  }
+  const haveJob = reusedJob != null;
+  const haveSums = normalized.ledgerSums != null;
+  const haveLock = normalized.lockAt !== undefined;
+
   const [jobRows, cos, lineRows, events, sumRows, lockRows, budgetRows] = await Promise.all([
-    db
-      .select()
-      .from(jobs)
-      .where(and(eq(jobs.companyId, companyId), eq(jobs.number, jobNumber)))
-      .limit(1),
+    haveJob
+      ? Promise.resolve([reusedJob!])
+      : db
+          .select()
+          .from(jobs)
+          .where(and(eq(jobs.companyId, companyId), eq(jobs.number, jobNumber)))
+          .limit(1),
     db
       .select()
       .from(changeOrders)
@@ -587,35 +619,50 @@ export async function listChangeOrders(
         ),
       )
       .orderBy(asc(changeOrderEvents.at)),
-    db
-      .select({
-        original: sql<number>`coalesce(sum(${costItems.obLaborCents} + ${costItems.obMaterialCents} + ${costItems.obEquipmentCents} + ${costItems.obSubCents}), 0)`.mapWith(
-          Number,
-        ),
-        current: sql<number>`coalesce(sum(${costItems.cbLaborCents} + ${costItems.cbMaterialCents} + ${costItems.cbEquipmentCents} + ${costItems.cbSubCents}), 0)`.mapWith(
-          Number,
-        ),
-      })
-      .from(costItems)
-      .where(
-        and(
-          eq(costItems.companyId, companyId),
-          jobIdIn(costItems.jobId),
-          eq(costItems.isLeaf, true),
-        ),
-      ),
-    db
-      .select({ lockedAt: progressClaims.lockedAt })
-      .from(progressClaims)
-      .where(
-        and(
-          eq(progressClaims.companyId, companyId),
-          jobIdIn(progressClaims.jobId),
-          eq(progressClaims.status, "locked"),
-        ),
-      )
-      .orderBy(desc(progressClaims.lockedAt))
-      .limit(1),
+    haveSums
+      ? Promise.resolve([
+          {
+            original: normalized.ledgerSums!.original,
+            current: normalized.ledgerSums!.current,
+          },
+        ])
+      : db
+          .select({
+            original: sql<number>`coalesce(sum(${costItems.obLaborCents} + ${costItems.obMaterialCents} + ${costItems.obEquipmentCents} + ${costItems.obSubCents}), 0)`.mapWith(
+              Number,
+            ),
+            current: sql<number>`coalesce(sum(${costItems.cbLaborCents} + ${costItems.cbMaterialCents} + ${costItems.cbEquipmentCents} + ${costItems.cbSubCents}), 0)`.mapWith(
+              Number,
+            ),
+          })
+          .from(costItems)
+          .where(
+            and(
+              eq(costItems.companyId, companyId),
+              jobIdIn(costItems.jobId),
+              eq(costItems.isLeaf, true),
+            ),
+          ),
+    haveLock
+      ? Promise.resolve([{ lockedAt: normalized.lockAt ?? null }])
+      : // With a reused job id, go through lastLockDate so MCO-LOCK can spy;
+        // otherwise keep the parallel job-number lock select (main cold path).
+        haveJob
+          ? lastLockDate(companyId, reusedJob!.id).then((lockedAt) => [
+              { lockedAt },
+            ])
+          : db
+              .select({ lockedAt: progressClaims.lockedAt })
+              .from(progressClaims)
+              .where(
+                and(
+                  eq(progressClaims.companyId, companyId),
+                  jobIdIn(progressClaims.jobId),
+                  eq(progressClaims.status, "locked"),
+                ),
+              )
+              .orderBy(desc(progressClaims.lockedAt))
+              .limit(1),
     db
       .select()
       .from(costItems)

@@ -536,6 +536,9 @@ function CostCodeLabel({
   const codeClass =
     "mr-2 font-mono text-label text-muted-foreground";
   if (n.isLeaf && jobNumber) {
+    // Plain <a>: next/link still fires ?_rsc= after paint under partialPrefetching
+    // (even with prefetch={false}), and a job WBS can enqueue dozens of proxy+app
+    // pool hits that hold verify networkidle under the warm 24-browser burst.
     return (
       <a
         href={`/app/jobs/${jobNumber}/cost-items/${encodeURIComponent(n.code)}`}

@@ -16,8 +16,7 @@ import { listCrews } from "@/server/plans";
 import {
   draftClaimForJob,
   getApprovalPendingByCostItem,
-  getReportedActualsForOpenPlans,
-  type ReportLineActual,
+  getReportedActualsForPlans,
 } from "@/server/progress";
 import { seedNow } from "@/server/seed-clock";
 
@@ -102,8 +101,10 @@ export type JobPageTiming = {
 
 /**
  * Full job-page data path. Session-free (companyId + role) so vitest can import
- * without next/headers. Overlaps reported-actuals with sibling fetches once
- * open plans resolve — removes the serial await that sat after Promise.all.
+ * without next/headers. Light siblings + plans overlap first; heavy CO + EV
+ * wait until plans resolve so peak pool checkouts under 24-browser × pool-20
+ * stay lower (Verify i2 @ 0189eca load 1046 / idle 1587). Reported-actuals
+ * overlap the heavy wave. Reads stay keyed by job number where possible.
  */
 export async function loadJobPage(
   companyId: string,
@@ -112,47 +113,29 @@ export async function loadJobPage(
 ) {
   const caps = jobPageCaps(role);
   const todayLA = planDateToday(seedNow());
-  // Every read is keyed by job number, so the WBS, plans, change orders, and
-  // the lock button share one round trip instead of waiting on the job id.
+  // Same WRITES-filtered feed as before (via job-changes, not assistant/actions).
   const changesP = jobChanges(companyId, number, 40, 0, {
     excludeCostLanguage: role === "foreman",
   });
-  const changeOrdersP = listChangeOrders(companyId, number);
   const laborMhP = laborMhMilliByCostItem(companyId, number);
   const pagePlansP = getJobPagePlans(companyId, number, todayLA);
-  const reportedP = getReportedActualsForOpenPlans(companyId, number, todayLA);
   const draftP = caps.canLock
     ? draftClaimForJob(companyId, number)
     : Promise.resolve(null);
-  const evP = caps.canEvEdit
-    ? getJobEvControls(companyId, number)
-    : Promise.resolve({ milestones: [], pmItems: [] });
   const approvalP = getApprovalPendingByCostItem(companyId, number);
   const crewsP = caps.canCreatePlan ? listCrews(companyId) : Promise.resolve([]);
   const p = await getJobCached(companyId, number);
   if (!p) return null;
 
-  const [
-    pagePlans,
-    reportedAll,
-    changes,
-    draftClaim,
-    evControls,
-    approvalPending,
-    coData,
-    crewRows,
-    laborMhByItem,
-  ] = await Promise.all([
-    pagePlansP,
-    reportedP,
+  const lightP = Promise.all([
     changesP,
     draftP,
-    evP,
     approvalP,
-    changeOrdersP,
     crewsP,
     laborMhP,
   ]);
+
+  const pagePlans = await pagePlansP;
   // Pre-surface open headers — JobNewPlanSlot receives this (same as main).
   const plans = pagePlans.openPlans;
   const { open: openPlans, today } = jobPagePlanSurface(plans);
@@ -160,10 +143,29 @@ export async function loadJobPage(
   const reportable = openPlans.filter(
     (pl) => pl.status === "issued" || pl.status === "reported",
   );
-  const reportedByPlan: Record<string, Record<string, ReportLineActual>> = {};
-  for (const pl of reportable) {
-    reportedByPlan[pl.id] = reportedAll[pl.id] ?? {};
-  }
+
+  const heavyP = Promise.all([
+    caps.canEvEdit
+      ? getJobEvControls(companyId, number)
+      : Promise.resolve({ milestones: [], pmItems: [] }),
+    listChangeOrders(companyId, number, {
+      job: p.job,
+      ledgerSums: {
+        original: p.money.job.obCents,
+        current: p.money.job.cbCents,
+      },
+      lockAt: p.lockAt,
+    }),
+    getReportedActualsForPlans(
+      companyId,
+      reportable.map((pl) => pl.id),
+    ),
+  ]);
+
+  const [
+    [changes, draftClaim, approvalPending, crewRows, laborMhByItem],
+    [evControls, coData, reportedByPlan],
+  ] = await Promise.all([lightP, heavyP]);
 
   return {
     p,
